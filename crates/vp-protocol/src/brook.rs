@@ -353,7 +353,14 @@ impl<S: ProxyStream> BrookStream<S> {
                         let mut rb = tokio::io::ReadBuf::new(&mut hdr[*fill..]);
                         match Pin::new(&mut self.io).poll_read(cx, &mut rb) {
                             Poll::Ready(Ok(())) if rb.filled().is_empty() => {
-                                return Poll::Ready(Ok(())); // EOF（记录边界）
+                                if *fill == 0 {
+                                    self.eof = true;
+                                    return Poll::Ready(Ok(())); // EOF（记录边界）
+                                }
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "brook: 记录头中断",
+                                )));
                             }
                             Poll::Ready(Ok(())) => *fill += rb.filled().len(),
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -451,7 +458,7 @@ impl<S: ProxyStream> AsyncRead for BrookStream<S> {
         cx: &mut Context<'_>,
         rb: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.rbuf.is_empty() || !self.dgrams.is_empty() || (!self.eof && self.fatal.is_none()) {
+        if self.rbuf.is_empty() && self.dgrams.is_empty() && !self.eof && self.fatal.is_none() {
             ready!(self.pump_read(cx))?;
         }
         if let Some(e) = &self.fatal {
@@ -675,17 +682,22 @@ impl BrookInbound {
                             rest = &rest[k..];
                         }
                     }
+                    let _ = wh.shutdown().await;
                 });
                 let mut b = vec![0u8; 16384];
+                let mut rec_open = true;
                 loop {
                     tokio::select! {
-                        r = rec_rx.recv() => match r {
+                        r = rec_rx.recv(), if rec_open => match r {
                             Some(data) => {
                                 if !data.is_empty() && remote.write_all(&data).await.is_err() {
                                     break;
                                 }
                             }
-                            None => break,
+                            None => {
+                                rec_open = false;
+                                let _ = remote.shutdown().await;
+                            }
                         },
                         n = remote.read(&mut b) => match n {
                             Ok(0) | Err(_) => break,
@@ -697,8 +709,9 @@ impl BrookInbound {
                         }
                     }
                 }
+                drop(chunk_tx);
+                let _ = writer.await;
                 reader.abort();
-                writer.abort();
                 Ok(())
             }
             Mode::Uot => self.serve_uot(rh, wh, tx, rx, src, dst).await,
@@ -1068,5 +1081,113 @@ mod tests {
                 .unwrap();
             assert_eq!(pkt.data.as_ref(), payload.as_slice());
         }
+    }
+
+    #[tokio::test]
+    async fn brook_stream_eof_and_small_read_drain() {
+        let (mut server_io, client_io) = tokio::io::duplex(1024);
+        let nonce = [3u8; NONCE_LEN];
+        let key = [9u8; KEY_LEN];
+        let mut srv_tx = BrookCipher::new(nonce, key).unwrap();
+        let cli_tx = BrookCipher::new(nonce, key).unwrap();
+        let cli_rx = BrookCipher::new(nonce, key).unwrap();
+
+        let rec = srv_tx.seal(b"hello brook");
+        server_io.write_all(&rec).await.unwrap();
+        // 仅发送 1 条记录，先保持底层不关闭以验证小缓冲读不会在 pump_read 阻塞，随后关闭触发 EOF
+        let mut stream = BrookStream::new(client_io, cli_tx, cli_rx, false);
+
+        let mut head = [0u8; 5];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut head))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&head, b"hello");
+
+        // rbuf 中仍有剩余 6 字节，即使底层流仍无新数据也应立即返回
+        let mut tail = [0u8; 16];
+        let n = timeout(Duration::from_secs(2), stream.read(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&tail[..n], b" brook");
+
+        drop(server_io);
+        // 记录边界 EOF：不应触发 debug_assert!(self.eof)，多次读均返回 Ok(0)
+        for _ in 0..2 {
+            let mut z = [0u8; 8];
+            let n = timeout(Duration::from_secs(2), stream.read(&mut z))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn brook_stream_truncated_header_unexpected_eof() {
+        let (mut server_io, client_io) = tokio::io::duplex(1024);
+        let nonce = [5u8; NONCE_LEN];
+        let key = [11u8; KEY_LEN];
+        let mut srv_tx = BrookCipher::new(nonce, key).unwrap();
+        let cli_tx = BrookCipher::new(nonce, key).unwrap();
+        let cli_rx = BrookCipher::new(nonce, key).unwrap();
+
+        let rec = srv_tx.seal(b"partial");
+        // 截断头部（小于 HDR_LEN = 18）后关闭连接
+        server_io.write_all(&rec[..7]).await.unwrap();
+        drop(server_io);
+
+        let mut stream = BrookStream::new(client_io, cli_tx, cli_rx, false);
+        let mut buf = [0u8; 16];
+        let err = timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn brook_server_closes_immediately_after_response() {
+        // 复现短连接 HTTP 204 场景：上游发完响应立刻关闭连接，Inbound 不得因 abort 丢弃 writer 队列中的数据
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = s.shutdown().await;
+        });
+
+        let server =
+            Arc::new(BrookInbound::new("127.0.0.1", 0, "bk-srv", &["pw123".to_string()]).unwrap());
+        let port = server.clone().start(test_ctx()).await.unwrap();
+
+        let out = outbound_plain("127.0.0.1", port, "pw123");
+        let dst = DstAddr::new("127.0.0.1", target_port);
+        let sess = Session::new_tcp("t".into(), None, dst.clone());
+        let mut s = timeout(Duration::from_secs(5), out.connect_stream(&sess, &dst))
+            .await
+            .unwrap()
+            .unwrap();
+
+        s.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(5), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 204 No Content"),
+            "短连接响应被丢弃或损坏: {text:?}"
+        );
     }
 }

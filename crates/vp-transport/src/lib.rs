@@ -604,9 +604,10 @@ pub fn global_node_resolver() -> Option<(std::sync::Arc<vp_dns::Resolver>, bool)
 }
 
 pub use vp_dns::{
-    connect_tcp_bound_with_opts, create_udp_socket_with_opts, get_bind_interface_index,
-    get_bind_interface_name, get_routing_mark, set_bind_interface_index, set_bind_interface_name,
-    set_routing_mark,
+    SocketProtectFn, connect_tcp_bound_with_opts, create_udp_socket_with_opts,
+    get_bind_interface_index, get_bind_interface_name, get_routing_mark, has_socket_protect,
+    set_bind_interface_index, set_bind_interface_name, set_routing_mark, set_socket_protect,
+    set_socket_protect_handler,
 };
 
 /// 节点专属网络出站选项（优先于全局默认配置）

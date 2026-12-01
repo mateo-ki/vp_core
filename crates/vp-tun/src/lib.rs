@@ -160,8 +160,14 @@ async fn create_tun_device(cfg: &TunConfig) -> Result<Box<dyn vp_core::ProxyStre
     if let Some(fd) = cfg.fd {
         #[cfg(unix)]
         {
+            // dup() 复制一份 fd 交给 tun::AsyncDevice 托管释放：
+            // 宿主始终保留原始 tun_fd 的所有权（启动失败或 vp_stop 后由宿主自行 close，不会二次关闭或泄漏）。
+            let dup_fd = unsafe { libc::dup(fd) };
+            if dup_fd < 0 {
+                return Err(Error::Io(std::io::Error::last_os_error()));
+            }
             let mut tcfg = tun::Configuration::default();
-            tcfg.raw_fd(fd);
+            tcfg.raw_fd(dup_fd);
             tcfg.close_fd_on_drop(true);
             tcfg.mtu(cfg.mtu);
             match cfg.address {
@@ -176,11 +182,13 @@ async fn create_tun_device(cfg: &TunConfig) -> Result<Box<dyn vp_core::ProxyStre
                 }
             }
             info!(
-                "TUN 移动端模式（外部 FD={fd}，基于 epoll 纯异步非阻塞事件驱动）: fakeip={}",
+                "TUN 移动端模式（外部 FD={fd} -> dup={dup_fd}，基于 epoll 纯异步非阻塞事件驱动）: fakeip={}",
                 cfg.fake_ip_range
             );
-            let dev = tun::create_as_async(&tcfg)
-                .map_err(|e| Error::Other(format!("从外部 FD 创建 TUN 异步设备失败: {e}")))?;
+            let dev = tun::create_as_async(&tcfg).map_err(|e| {
+                unsafe { libc::close(dup_fd) };
+                Error::Other(format!("从外部 FD 创建 TUN 异步设备失败: {e}"))
+            })?;
             return Ok(Box::new(vp_core::stream::Opaque(dev)));
         }
         #[cfg(not(unix))]

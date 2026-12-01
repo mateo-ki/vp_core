@@ -2228,7 +2228,7 @@ impl OpenVpnOutbound {
         for addr in &addrs {
             let tcp = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                tokio::net::TcpStream::connect(addr),
+                vp_transport::connect_tcp_stream(*addr),
             )
             .await
             {

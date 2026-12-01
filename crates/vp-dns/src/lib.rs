@@ -16,6 +16,88 @@ static BIND_INTERFACE_NAME: std::sync::RwLock<Option<String>> = std::sync::RwLoc
 static GLOBAL_FAKE_IP_POOL: std::sync::RwLock<Option<std::sync::Arc<FakeIpPool>>> =
     std::sync::RwLock::new(None);
 
+/// 宿主机（如 Android `VpnService.protect(fd)`）同步保护回调 C-ABI 签名。
+/// 返回 `0` 表示保护成功；非 `0` 表示失败（内核将立即关闭套接字并中止拨号）。
+pub type SocketProtectFn = unsafe extern "C" fn(
+    fd: std::os::raw::c_int,
+    user_data: *mut std::ffi::c_void,
+) -> std::os::raw::c_int;
+
+#[derive(Clone)]
+enum SocketProtectHook {
+    C {
+        func: SocketProtectFn,
+        user_data: usize,
+    },
+    Rust(std::sync::Arc<dyn Fn(i32) -> bool + Send + Sync>),
+}
+
+static SOCKET_PROTECT: std::sync::RwLock<Option<SocketProtectHook>> = std::sync::RwLock::new(None);
+
+/// 注册 C-ABI 同步套接字保护回调（传入 `None` 可清除）。
+/// 线程安全；回调会在出站 TCP/UDP/QUIC/DNS 套接字发起 connect/bind/send 前同步触发。
+///
+/// # Safety
+/// 当 `cb` 为 `Some` 时，调用方须保证其在整个使用期内保持有效且可跨线程同步调用，
+/// 且 `user_data` 指针在回调被清除前保持有效。
+pub unsafe fn set_socket_protect(cb: Option<SocketProtectFn>, user_data: *mut std::ffi::c_void) {
+    let mut guard = SOCKET_PROTECT.write().unwrap();
+    *guard = cb.map(|func| SocketProtectHook::C {
+        func,
+        user_data: user_data as usize,
+    });
+}
+
+/// 注册安全 Rust 闭包作为套接字保护回调（Android JNI / 单元测试用，传入 `None` 清除）。
+pub fn set_socket_protect_handler(
+    handler: Option<std::sync::Arc<dyn Fn(i32) -> bool + Send + Sync>>,
+) {
+    let mut guard = SOCKET_PROTECT.write().unwrap();
+    *guard = handler.map(SocketProtectHook::Rust);
+}
+
+/// 当前是否已注册套接字保护回调
+pub fn has_socket_protect() -> bool {
+    SOCKET_PROTECT.read().unwrap().is_some()
+}
+
+fn protect_socket(socket: &socket2::Socket) -> std::io::Result<()> {
+    let hook = SOCKET_PROTECT.read().unwrap().clone();
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    let fd = {
+        use std::os::fd::AsRawFd;
+        socket.as_raw_fd() as i32
+    };
+    #[cfg(windows)]
+    let fd = {
+        use std::os::windows::io::AsRawSocket;
+        socket.as_raw_socket() as i32
+    };
+    let ok = match hook {
+        SocketProtectHook::C { func, user_data } => {
+            (unsafe {
+                func(
+                    fd as std::os::raw::c_int,
+                    user_data as *mut std::ffi::c_void,
+                )
+            }) == 0
+        }
+        SocketProtectHook::Rust(f) => f(fd),
+    };
+    if ok {
+        Ok(())
+    } else {
+        tracing::error!("socket protect 回调失败 (fd={fd})，已关闭并中止使用该套接字");
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socket protect failed for fd={fd}"),
+        ))
+    }
+}
+
 /// 设置全局共享的 Fake-IP 池（供 TUN、独立 DNS、redir/tproxy/mixed/socks5/udp 全入站统一分配与反查）
 pub fn set_global_fake_ip_pool(pool: Option<std::sync::Arc<FakeIpPool>>) {
     *GLOBAL_FAKE_IP_POOL.write().unwrap() = pool;
@@ -195,43 +277,17 @@ pub fn create_udp_socket_with_opts(
     if_name_opt: Option<&str>,
     routing_mark_opt: Option<u32>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
+    let non_loopback = !bind_addr.ip().is_loopback();
+    let need_protect = non_loopback && has_socket_protect();
     #[cfg(windows)]
     {
         let _ = routing_mark_opt;
-        if !bind_addr.ip().is_loopback() {
-            if let Some(if_idx) = windows_bind_index(if_name_opt) {
-                let domain = match bind_addr {
-                    SocketAddr::V4(_) => socket2::Domain::IPV4,
-                    SocketAddr::V6(_) => socket2::Domain::IPV6,
-                };
-                let socket = socket2::Socket::new(
-                    domain,
-                    socket2::Type::DGRAM,
-                    Some(socket2::Protocol::UDP),
-                )?;
-                socket.set_nonblocking(true)?;
-
-                bind_socket_to_interface(&socket, bind_addr, if_idx)?;
-                let effective = match (interface_ipv4(if_idx), bind_addr) {
-                    (Some(ip), SocketAddr::V4(_)) => SocketAddr::new(std::net::IpAddr::V4(ip), 0),
-                    _ => bind_addr,
-                };
-                socket.bind(&effective.into())?;
-
-                let std_sock: std::net::UdpSocket = socket.into();
-                return tokio::net::UdpSocket::from_std(std_sock);
-            }
-        }
-    }
-    #[cfg(unix)]
-    {
-        let has_override = if_name_opt.is_some() || routing_mark_opt.is_some();
-        if !bind_addr.ip().is_loopback()
-            && (has_override
-                || get_routing_mark().is_some()
-                || get_bind_interface_name().is_some()
-                || get_bind_interface_index().is_some())
-        {
+        let if_idx_opt = if non_loopback {
+            windows_bind_index(if_name_opt)
+        } else {
+            None
+        };
+        if if_idx_opt.is_some() || need_protect {
             let domain = match bind_addr {
                 SocketAddr::V4(_) => socket2::Domain::IPV4,
                 SocketAddr::V6(_) => socket2::Domain::IPV6,
@@ -239,7 +295,50 @@ pub fn create_udp_socket_with_opts(
             let socket =
                 socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
             socket.set_nonblocking(true)?;
-            apply_unix_outbound_opts(&socket, bind_addr.is_ipv6(), if_name_opt, routing_mark_opt);
+            protect_socket(&socket)?;
+
+            let effective = if let Some(if_idx) = if_idx_opt {
+                bind_socket_to_interface(&socket, bind_addr, if_idx)?;
+                match (interface_ipv4(if_idx), bind_addr) {
+                    (Some(ip), SocketAddr::V4(_)) => SocketAddr::new(std::net::IpAddr::V4(ip), 0),
+                    _ => bind_addr,
+                }
+            } else {
+                bind_addr
+            };
+            socket.bind(&effective.into())?;
+
+            let std_sock: std::net::UdpSocket = socket.into();
+            return tokio::net::UdpSocket::from_std(std_sock);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let has_override = if_name_opt.is_some() || routing_mark_opt.is_some();
+        let has_bind_opts = non_loopback
+            && (has_override
+                || get_routing_mark().is_some()
+                || get_bind_interface_name().is_some()
+                || get_bind_interface_index().is_some());
+        if has_bind_opts || need_protect {
+            let domain = match bind_addr {
+                SocketAddr::V4(_) => socket2::Domain::IPV4,
+                SocketAddr::V6(_) => socket2::Domain::IPV6,
+            };
+            let socket =
+                socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+            socket.set_nonblocking(true)?;
+            if has_bind_opts {
+                apply_unix_outbound_opts(
+                    &socket,
+                    bind_addr.is_ipv6(),
+                    if_name_opt,
+                    routing_mark_opt,
+                );
+            }
+            if need_protect {
+                protect_socket(&socket)?;
+            }
             socket.bind(&bind_addr.into())?;
             let std_sock: std::net::UdpSocket = socket.into();
             return tokio::net::UdpSocket::from_std(std_sock);
@@ -304,86 +403,89 @@ pub async fn connect_tcp_bound(addr: SocketAddr) -> std::io::Result<tokio::net::
     connect_tcp_bound_with_opts(addr, None, None).await
 }
 
+async fn connect_socket2_tcp(
+    socket: socket2::Socket,
+    addr: SocketAddr,
+) -> std::io::Result<tokio::net::TcpStream> {
+    socket.set_nonblocking(true)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => {
+            let std_stream: std::net::TcpStream = socket.into();
+            tokio::net::TcpStream::from_std(std_stream)
+        }
+        Err(e) if is_connect_in_progress(&e) => {
+            let std_stream: std::net::TcpStream = socket.into();
+            let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
+            tokio_stream.writable().await?;
+            if let Some(err) = tokio_stream.take_error()? {
+                return Err(err);
+            }
+            Ok(tokio_stream)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn is_connect_in_progress(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEWOULDBLOCK)
+        || e.kind() == std::io::ErrorKind::WouldBlock
+}
+
+#[cfg(unix)]
+fn is_connect_in_progress(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EINPROGRESS) || e.kind() == std::io::ErrorKind::WouldBlock
+}
+
 /// 带有特定网卡或路由标记覆盖的 TCP 拨号
 pub async fn connect_tcp_bound_with_opts(
     addr: SocketAddr,
     if_name_opt: Option<&str>,
     routing_mark_opt: Option<u32>,
 ) -> std::io::Result<tokio::net::TcpStream> {
+    let non_loopback = !addr.ip().is_loopback();
+    let need_protect = non_loopback && has_socket_protect();
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+
     #[cfg(windows)]
     {
         let _ = routing_mark_opt;
-        if !addr.ip().is_loopback() {
-            if let Some(if_idx) = windows_bind_index(if_name_opt) {
-                let domain = match addr {
-                    SocketAddr::V4(_) => socket2::Domain::IPV4,
-                    SocketAddr::V6(_) => socket2::Domain::IPV6,
-                };
-                let socket = socket2::Socket::new(
-                    domain,
-                    socket2::Type::STREAM,
-                    Some(socket2::Protocol::TCP),
-                )?;
-                socket.set_nonblocking(true)?;
+        let if_idx_opt = if non_loopback {
+            windows_bind_index(if_name_opt)
+        } else {
+            None
+        };
+        if if_idx_opt.is_some() || need_protect {
+            let socket =
+                socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+            protect_socket(&socket)?;
+            if let Some(if_idx) = if_idx_opt {
                 bind_tcp_socket_to_interface(&socket, addr, if_idx)?;
-                match socket.connect(&addr.into()) {
-                    Ok(()) => {
-                        let std_stream: std::net::TcpStream = socket.into();
-                        return tokio::net::TcpStream::from_std(std_stream);
-                    }
-                    Err(e)
-                        if e.raw_os_error()
-                            == Some(windows_sys::Win32::Networking::WinSock::WSAEWOULDBLOCK) =>
-                    {
-                        let std_stream: std::net::TcpStream = socket.into();
-                        let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
-                        tokio_stream.writable().await?;
-                        if let Some(err) = tokio_stream.take_error()? {
-                            return Err(err);
-                        }
-                        return Ok(tokio_stream);
-                    }
-                    Err(e) => return Err(e),
-                }
             }
+            return connect_socket2_tcp(socket, addr).await;
         }
     }
     #[cfg(unix)]
     {
         let has_override = if_name_opt.is_some() || routing_mark_opt.is_some();
-        if !addr.ip().is_loopback()
+        let has_bind_opts = non_loopback
             && (has_override
                 || get_routing_mark().is_some()
                 || get_bind_interface_name().is_some()
-                || get_bind_interface_index().is_some())
-        {
-            let domain = match addr {
-                SocketAddr::V4(_) => socket2::Domain::IPV4,
-                SocketAddr::V6(_) => socket2::Domain::IPV6,
-            };
+                || get_bind_interface_index().is_some());
+        if has_bind_opts || need_protect {
             let socket =
                 socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-            socket.set_nonblocking(true)?;
-            apply_unix_outbound_opts(&socket, addr.is_ipv6(), if_name_opt, routing_mark_opt);
-            match socket.connect(&addr.into()) {
-                Ok(()) => {
-                    let std_stream: std::net::TcpStream = socket.into();
-                    return tokio::net::TcpStream::from_std(std_stream);
-                }
-                Err(e)
-                    if e.raw_os_error() == Some(libc::EINPROGRESS)
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    let std_stream: std::net::TcpStream = socket.into();
-                    let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
-                    tokio_stream.writable().await?;
-                    if let Some(err) = tokio_stream.take_error()? {
-                        return Err(err);
-                    }
-                    return Ok(tokio_stream);
-                }
-                Err(e) => return Err(e),
+            if has_bind_opts {
+                apply_unix_outbound_opts(&socket, addr.is_ipv6(), if_name_opt, routing_mark_opt);
             }
+            if need_protect {
+                protect_socket(&socket)?;
+            }
+            return connect_socket2_tcp(socket, addr).await;
         }
     }
     // Linux TCP_FASTOPEN_CONNECT：出站 connect 后内核尝试把首次写入的数据并入 SYN 包，
@@ -392,28 +494,13 @@ pub async fn connect_tcp_bound_with_opts(
     #[cfg(target_os = "linux")]
     {
         if let Ok(socket) = tfo_connect_socket(addr) {
-            socket.set_nonblocking(true)?;
-            match socket.connect(&addr.into()) {
-                Ok(()) => {
-                    let std_stream: std::net::TcpStream = socket.into();
-                    return tokio::net::TcpStream::from_std(std_stream);
-                }
-                Err(e)
-                    if e.raw_os_error() == Some(libc::EINPROGRESS)
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    let std_stream: std::net::TcpStream = socket.into();
-                    let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
-                    tokio_stream.writable().await?;
-                    if let Some(err) = tokio_stream.take_error()? {
-                        return Err(err);
-                    }
-                    return Ok(tokio_stream);
-                }
-                Err(e) => return Err(e),
+            if need_protect {
+                protect_socket(&socket)?;
             }
+            return connect_socket2_tcp(socket, addr).await;
         }
     }
+    let _ = domain;
     tokio::net::TcpStream::connect(addr).await
 }
 

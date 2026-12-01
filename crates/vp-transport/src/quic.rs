@@ -100,8 +100,20 @@ pub async fn quic_connect(
     skip_verify: bool,
     cfg: &QuicConfig,
 ) -> Result<QuicStream> {
-    let mut ep = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())
-        .map_err(|e| Error::Io(std::io::Error::other(format!("quic endpoint: {e}"))))?;
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let tokio_sock = crate::create_udp_socket(bind)?;
+    let std_sock = tokio_sock.into_std().map_err(Error::Io)?;
+    let mut ep = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        std_sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| Error::Io(std::io::Error::other(format!("quic endpoint: {e}"))))?;
     ep.set_default_client_config(client_config(skip_verify, &cfg.alpn));
     let conn = ep
         .connect(addr, server_name)

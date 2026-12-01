@@ -45,16 +45,19 @@ vpcore-android-v1.6.0.zip
 </application>
 ```
 
-### 3. 在 `VpnService` 中一键拉起内核
+### 3. 在 `VpnService` 中一键拉起内核（含出站 `protect` 与网络切换契约）
 ```kotlin
 import android.net.VpnService
+import android.os.ParcelFileDescriptor
 import com.vpcore.VPCore
 
 class MyVpnService : VpnService() {
+    private var vpnInterface: ParcelFileDescriptor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 1. 初始化日志
+        // 1. 初始化日志并绑定 VpnService.protect 回调（防止出站 TCP/UDP/QUIC/DNS 套接字回环进自身 TUN）
         VPCore.setupLogger("info")
+        VPCore.bindVpnService(this)
 
         // 2. 配置 YAML / JSON 规则文本
         val configYaml = """
@@ -68,33 +71,57 @@ class MyVpnService : VpnService() {
         """.trimIndent()
 
         // 3. 构建 Android 虚拟网卡
-        val vpnInterface = Builder()
+        val iface = Builder()
             .setSession("VP_Core")
             .addAddress("172.19.0.1", 30)
             .addDnsServer("172.19.0.2")
             .addRoute("0.0.0.0", 0)
             .setMtu(1500)
             .establish() ?: return START_NOT_STICKY
+        vpnInterface = iface
 
-        // 4. 将网卡 fd 注入内核启动
-        VPCore.startCore(configYaml, vpnInterface).onSuccess {
+        // 4. 将网卡 fd 注入内核启动（内核内部 dup() 持有副本，宿主始终保留 vpnInterface 所有权）
+        VPCore.startCore(configYaml, iface).onSuccess {
             println("VP_Core 内核启动成功，版本: ${VPCore.coreVersion}")
         }.onFailure { err ->
             System.err.println("内核启动失败: ${err.message}")
+            iface.close()
+            vpnInterface = null
         }
 
         return START_STICKY
     }
 
+    // Wi-Fi <-> 蜂窝切换、断网重连、休眠唤醒时由 ConnectivityManager.NetworkCallback 触发：
+    fun onUnderlyingNetworkChanged() {
+        // 若 TUN 接口未重建（tun_fd 仍有效）：清理旧连接与 DNS 缓存
+        VPCore.notifyNetworkChanged()
+        // 若宿主重新调用 Builder.establish() 生成了新的 ParcelFileDescriptor，请先 stopCore()+close 旧 iface，再 startCore()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        // 停止内核并释放资源
         VPCore.stopCore()
+        VPCore.bindVpnService(null)
+        vpnInterface?.close()
+        vpnInterface = null
     }
 }
 ```
 
-### 4. 运行时操作
+### 4. FD 所有权与网络切换契约
+1. **TUN `fd` 所有权**：
+   - `vp_start(config_str, tun_fd)` 在 Unix/Android 平台内部通过 `dup(tun_fd)` 复制文件描述符交由内核托管，`vp_stop()` 或启动失败时仅关闭内核持有的副本；
+   - **宿主始终保留原始 `tun_fd` / `ParcelFileDescriptor` 的所有权**：若 `startCore()` 失败，或在 `stopCore()` 停止内核之后，由宿主调用 `ParcelFileDescriptor.close()` 关闭；
+   - `vp_reload()` / `reloadConfig()` 不会替换或关闭已绑定的外部 `tun_fd`。
+2. **出站 `protect(fd)` 保障**：
+   - 宿主通过 `VPCore.bindVpnService(this)` 或 C-ABI `vp_set_socket_protect` 注册同步回调；
+   - 内核在创建任何非回环出站 TCP / UDP / QUIC / DNS 上游套接字后、`connect` / `bind` / `send` 前同步触发保护回调；若保护返回 `false`（非 `0`），内核立即关闭套接字并返回错误，绝不发送未保护报文。
+3. **网络切换 / 休眠唤醒**：
+   - **TUN 接口保持不变**（Android 默认 `VpnService` 切网不重建 `tun_fd`）：宿主收到 `NetworkCallback.onAvailable` / `onLost` 时调用 `VPCore.notifyNetworkChanged()`（或 `vp_notify_network_change()`），内核立即终止旧网络上的活跃连接并清空 DNS/ECH 缓存；
+   - **TUN 接口需要重建**（例如 MTU / 虚拟 IP / 路由表变更，重新 `establish()`）：宿主应依次执行 `stopCore()` -> 关闭旧 `ParcelFileDescriptor` -> `startCore(newConfig, newInterface)`。
+
+### 5. 运行时操作
 ```kotlin
 // 平滑重载配置（不掉线）
 VPCore.reloadConfig(newYaml).onSuccess { /* 重载成功 */ }

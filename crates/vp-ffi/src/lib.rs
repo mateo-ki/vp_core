@@ -42,6 +42,48 @@ fn clear_last_error() {
     *guard = None;
 }
 
+pub use vp_transport::SocketProtectFn;
+
+/// 注册宿主机（如 Android VpnService.protect）同步套接字保护回调。
+///
+/// 传 `None` 可清除已注册的回调。线程安全，可在 `vp_start` 前调用。
+/// 每次内核创建非 loopback 的出站 TCP/UDP/QUIC/DNS 套接字并在 connect/bind/send 前
+/// 都会同步调用 `cb(fd, user_data)`；若返回非 0，内核立即关闭套接字并中止该次连接。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp_set_socket_protect(
+    cb: Option<SocketProtectFn>,
+    user_data: *mut std::ffi::c_void,
+) -> c_int {
+    unsafe { vp_transport::set_socket_protect(cb, user_data) };
+    VP_OK
+}
+
+/// 通知内核底层物理网络发生变化（Wi-Fi ↔ 蜂窝、断网重连、休眠唤醒等）。
+///
+/// 当宿主 `VpnService` 的 `tun_fd` 仍然有效（仅底层网络切换）时，调用本接口会：
+/// 1. 立即关闭所有基于旧网络建立的活跃连接与会话；
+/// 2. 清空 DNS 与 ECH 解析缓存，后续新连接自动走新网络重新建连与解析。
+///
+/// 若宿主重建了 TUN 设备并获得新的 `tun_fd`，请改用 `vp_stop()` + `vp_start()`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp_notify_network_change() -> c_int {
+    clear_last_error();
+    let guard = match GLOBAL_CORE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    let Some(inst) = guard.as_ref() else {
+        set_last_error("当前没有运行中的内核实例");
+        return VP_ERR_NOT_RUNNING;
+    };
+
+    let closed = inst.app.conns.close_all();
+    inst.app.dns_handle.resolver().flush_cache();
+    tracing::info!("宿主通知网络变化：已清理 {closed} 条旧连接并刷新 DNS 缓存");
+    VP_OK
+}
+
 /// 初始化全局日志输出（支持 trace/debug/info/warn/error），多次调用幂等
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
@@ -396,13 +438,34 @@ rules:
             let reload_ret = vp_reload(reload_cfg.as_ptr());
             assert_eq!(reload_ret, VP_OK);
 
+            // 网络切换通知
+            assert_eq!(vp_notify_network_change(), VP_OK);
+
             // 正常停止
             let stop_ret = vp_stop();
             assert_eq!(stop_ret, VP_OK);
             assert_eq!(vp_is_running(), 0);
 
+            // 停止后再通知网络变化应返回 VP_ERR_NOT_RUNNING
+            assert_eq!(vp_notify_network_change(), VP_ERR_NOT_RUNNING);
+
             // 再次停止返回 VP_ERR_NOT_RUNNING
             assert_eq!(vp_stop(), VP_ERR_NOT_RUNNING);
+
+            // 注册/清除 socket protect C-ABI 回调
+            unsafe extern "C" fn deny_all(
+                _fd: std::os::raw::c_int,
+                _ud: *mut std::ffi::c_void,
+            ) -> std::os::raw::c_int {
+                -1
+            }
+            assert_eq!(
+                vp_set_socket_protect(Some(deny_all), std::ptr::null_mut()),
+                VP_OK
+            );
+            assert!(vp_transport::has_socket_protect());
+            assert_eq!(vp_set_socket_protect(None, std::ptr::null_mut()), VP_OK);
+            assert!(!vp_transport::has_socket_protect());
         }
     }
 }

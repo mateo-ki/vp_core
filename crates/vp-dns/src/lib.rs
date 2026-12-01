@@ -67,9 +67,9 @@ fn protect_socket(socket: &socket2::Socket) -> std::io::Result<()> {
         return Ok(());
     };
     #[cfg(unix)]
-    let fd = {
+    let fd: i32 = {
         use std::os::fd::AsRawFd;
-        socket.as_raw_fd() as i32
+        socket.as_raw_fd()
     };
     #[cfg(windows)]
     let fd = {
@@ -78,12 +78,7 @@ fn protect_socket(socket: &socket2::Socket) -> std::io::Result<()> {
     };
     let ok = match hook {
         SocketProtectHook::C { func, user_data } => {
-            (unsafe {
-                func(
-                    fd as std::os::raw::c_int,
-                    user_data as *mut std::ffi::c_void,
-                )
-            }) == 0
+            (unsafe { func(fd, user_data as *mut std::ffi::c_void) }) == 0
         }
         SocketProtectHook::Rust(f) => f(fd),
     };

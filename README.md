@@ -112,13 +112,13 @@ rules:
 | **VLESS** | Vision (XTLS)、REALITY、XUDP、packetaddr |
 | **VMess** | AEAD 全加密套件、XUDP、Mux.Cool |
 | **Trojan** | Trojan-Go 兼容、WebSocket/gRPC/XHTTP 承载 |
-| **Shadowsocks** | 全_cipher 套件、SS-2022 (blake3-aes-256-gcm 等)、SSR (含 obfs/protocol) |
+| **Shadowsocks** | 全_cipher 套件、SS-2022 (`2022-blake3-*`) TCP/原生 UDP 双向中继、SSR (含 obfs/protocol) |
 | **Hysteria 2** | Brutal CC、Salamander obfs、端口跳跃 |
 | **Hysteria 1** | QUIC 加速、obfs |
 | **TUIC v5** | 0-RTT、全 UDP 中继 |
 | **Juicity** | QUIC 原生客户端：官方 Go 实现线格式（TLS exporter 认证、trojanc 地址帧、QUIC 模式 UDP 中继）、pinned-cert-chain 钉扎 |
 | **WireGuard** | 用户态网络栈、全 UDP Full-Cone |
-| **MASQUE** | Cloudflare WARP 原生注册、RFC 9484 CONNECT-IP、P-256 mTLS |
+| **MASQUE** | Cloudflare WARP 原生注册、RFC 9484 CONNECT-IP、P-256 mTLS、SPKI 公钥钉扎、隧道内远程 DNS 解析 |
 | **OpenVPN** | 纯 Rust 客户端：TCP 传输、Key Method v2 认证、openvpn PRF 密钥派生、数据信道 AEAD（GCM/ChaCha20）与 CBC+HMAC-SHA1（SoftEther/VPN Gate 兼容）、smoltcp 用户态 IP 栈、下发 CA 链校验 |
 | **AnyTLS / NaiveProxy / Brook / Mieru / Snell / ShadowTLS** | 主流新型协议全覆盖 |
 | **SSH / SOCKS5 / HTTP(S)** | SSH direct-tcpip、级联上游代理 |
@@ -173,7 +173,7 @@ rules:
 
 三大移动平台独立 SDK 发布包（详见 `mobile/` 目录）：
 
-- **Android**：`arm64-v8a` / `armeabi-v7a` / `x86_64` + Kotlin 原生类 `com.vpcore.VPCore`，无缝对接 `VpnService`
+- **Android**：`arm64-v8a` / `armeabi-v7a` / `x86_64` + Kotlin 原生类 `com.vpcore.VPCore`，无缝对接 `VpnService`（同步 `protect(fd)`、`dup` 保留 `tun_fd` 所有权、切网状态清理）
 - **iOS / macOS**：官方标准 `VPCore.xcframework` + Swift 类 `VPCore.swift`，支持 SPM 一键引入
 - **HarmonyOS NEXT**：ArkTS (`VPCore.ets`) + Node-API C++ 桥接 + 类型定义
 

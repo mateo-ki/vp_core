@@ -1,3 +1,40 @@
+# 🚀 VP_Core v1.7.11 发布说明 / Release Notes：MASQUE 测速与远端解析 + SS/SS2022 原生 UDP + Android 生命周期 + DNS 热重载
+
+> **"修复 MASQUE 公网节点测速与远端 DNS 解析、Shadowsocks/SS2022 原生 UDP 报文编解码、Brook 流结束/尾包刷出缺陷，同时补齐 Android VPN `socket protect` / `tun_fd` 生命周期闭环与配置热重载 `DNS/hosts` 原子生效及 `restart_required` 显式提示。"**
+
+### 🐛 协议栈核心修复
+
+- **MASQUE 测速、SPKI 钉扎与远程 DNS 解析（#10，`vp-protocol/src/masque.rs`, `ip_stack.rs`）**：
+  - **SPKI 公钥钉扎跳过 WebPKI 伪装域名校验**：当节点配置 `public-key`（含 PEM 头剥离 `strip_pem_base64`）时，改用 pinned SPKI 公钥 + `rustls` TLS 1.2/1.3 签名验签完成服务端认证，不再被 Cloudflare WARP 证书与伪装 SNI（如 `www.speedtest.net`）触发 WebPKI CA/SNI 拒绝；新增回归测试 `test_masque_verifier_pin_match_accepts_without_skip_verify`；
+  - **HTTP/3 与用户态 IP 栈兼容**：`connect_masque_tunnel` 启动单向关键流排空（`spawn_uni_drainer`），响应解码循环跳过 RFC 9114 GREASE/未知帧并同步刷出 TX 队列；`QueueDevice::capabilities()` 启用标准 `ChecksumCapabilities::default()` 计算 IP/TCP/UDP 校验和，smoltcp 时钟对齐 `now_millis()`，并将 MASQUE 隧道 MTU 收敛至 `1200` 以内且在栈初始化时预置默认路由；
+  - **`remote-dns-resolve` 隧道内 DNS 解析**：通过 `MasqueOutbound::connect_packet` 向 `cfg.dns`（默认 `1.1.1.1:53`）发 UDP DNS A 查询并按 `tx_id` 循环匹配应答，避免本地 ISP DNS 污染导致的测速失败，并将重连监控循环经 `tokio::select!` 绑定至核心任务生命周期。
+- **Shadowsocks / SS2022 原生 UDP 报文编解码（#9，`vp-crypto/src/ss.rs`, `vp-protocol/src/udp_out.rs`, `ss.rs`）**：
+  - 修复此前 UDP 路径错误复用 TCP `AeadChunkCodec` 分块编码导致无法与 `mihomo` 等标准内核互通的问题；
+  - 在 `vp-crypto` 与 `vp-protocol` 按 SIP003（`[salt][AEAD(subkey, nonce=0, plain)]`）与 SIP022（16B AES-ECB 独立头 + BLAKE3 会话子密钥 AEAD / 24B 随机 nonce XChaCha20-Poly1305、`session_id`/`packet_id` 状态机与 `±30s` 时间窗校验）实现标准单包加密，并将入站回包目标 socket 切到 `vp_transport::create_udp_socket`；
+  - 新增 `udp_legacy_roundtrip_all_ciphers`、`udp_2022_roundtrip_all_ciphers` 与 `ss2022_udp_loopback_all_ciphers` 回归测试，并在 `scripts/matrix/` 补齐 `vpcore ↔ mihomo` 双向 `ss` / `ss22` Native UDP echo 实测。
+- **Brook EOF 置位、余量阻滞与短连接刷出修复（`vp-protocol/src/brook.rs`）**：
+  - 修复 `BrookInbound::serve` 在目标连接读到 EOF 后直接 `writer.abort()` 导致通道内已接收响应（如 HTTP 204）未及写出即丢失的竞态，改为 `drop(chunk_tx)` 后等待 `writer` 写完并 `shutdown`，且在客户端先半关闭时仅半关闭目标写端；
+  - 修复 `BrookStream::pump_read` 干净 EOF 未置位 `self.eof = true` 触发 `debug_assert!(self.eof)` panic、半截头未报 `UnexpectedEof` 以及 `poll_read` 有 `rbuf` 余量仍误调 `pump_read` 阻塞的问题；新增 `brook_stream_eof_and_small_read_drain`、`brook_stream_truncated_header_unexpected_eof`、`brook_server_closes_immediately_after_response` 单测。
+- **NaiveInbound 短连接 CANCEL 与并发稳定性（`vp-protocol/src/naive.rs`, `anytls.rs`）**：
+  - 修复 `NaiveInbound` 短连接 `CANCEL` 失败与读写 waker 抢占，加固测试超时边界。
+
+### 📱 Android VPN 生命周期与 `socket protect`（#9）
+
+- **全出站同步套接字保护（`vp-dns`, `vp-transport`, `vp-protocol/src/openvpn.rs`, `vp-ffi`）**：
+  - 新增 `SocketProtectFn` 与 `set_socket_protect` / `set_socket_protect_handler` / `has_socket_protect`，对所有非 loopback 的出站 TCP/UDP/QUIC/OpenVPN/DNS socket 在 `bind`/`connect`/`send` 前同步回调宿主保护（fail-closed：保护失败返回 `PermissionDenied` 并立即释放套接字）；新增进程隔离集成测试 `crates/vp-dns/tests/socket_protect.rs`；
+- **`tun_fd` 所有权保留与切网通知（`vp-tun`, `vp-ffi`, `mobile/android/`）**：
+  - Unix 平台 `create_tun_device` 对传入外部 `tun_fd` 通过 `libc::dup(fd)` 复制持有，核心失败或 `vp_stop()` 时不会关闭宿主 `ParcelFileDescriptor`；
+  - 新增 C-ABI `vp_set_socket_protect` / `vp_notify_network_change` 与对应 JNI / Kotlin `VPCore` 接口（`bindVpnService`、`registerSocketProtector`、`notifyNetworkChanged`，切网时清理所有活跃旧会话并刷新 DNS 缓存），并在 [vpcore.h](crates/vp-ffi/include/vpcore.h) 与 [mobile/android/README.md](mobile/android/README.md) 写明契约说明。
+
+### 🔄 配置热重载与 `restart_required` 显式提示（#9）
+
+- **DNS / `hosts` 原子热切换（`vp-dns/src/server.rs`, `vp-app`）**：
+  - 引入 `DnsRuntimeHandle` / `DnsServer::new_live`，`PUT /configs` 与 `vp_reload` 统一经 `commit_reload` 原子生效 `hosts`、`nameserver`、`fallback`、`fake-ip-filter` 与 `ipv6` 配置，且仅在 `sync_tun_state` 等结构检查全部通过后才提交全局状态，避免失败回滚污染；
+- **`restart_required` 状态公开（`vp-app/src/api/configs.rs`）**：
+  - 当检测到端口、监听器、`dns.listen` 或 `tun` 等无法热切换的结构字段变更时，`GET /configs` 返回 `restart_required` 与 `restart_required_fields`，`PUT /configs` 同步附带 `X-VP-Restart-Required` 与 `X-VP-Restart-Fields` 响应头；新增集成回归测试 `put_configs_hot_reloads_dns_hosts_and_reports_restart_fields`。
+
+---
+
 # 🚀 VP_Core v1.7.10 发布说明 / Release Notes：AnyTLS 背压防重传 + 明文 HTTP 代理合规转发 + RESTful 批量探针
 
 > **"根治经 AnyTLS 出站 / 混合入站发起上游 HTTPS 请求时偶发 `502 proxy-reset / UND_ERR_SOCKET` 的两大协议栈边界缺陷，并补齐 Clash RESTful 批量延迟探针与 CLI `--json` 干净管道输出。"**

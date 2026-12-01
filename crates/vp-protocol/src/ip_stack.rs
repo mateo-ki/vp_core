@@ -64,6 +64,7 @@ impl SharedQueues {
 
 pub struct QueueDevice {
     pub q: Arc<SharedQueues>,
+    pub mtu: usize,
 }
 
 pub struct StackRxToken(Vec<u8>);
@@ -106,8 +107,8 @@ impl Device for QueueDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU as usize;
-        caps.checksum = smoltcp::phy::ChecksumCapabilities::ignored();
+        caps.max_transmission_unit = self.mtu;
+        caps.checksum = smoltcp::phy::ChecksumCapabilities::default();
         caps
     }
 }
@@ -163,22 +164,50 @@ struct Sess {
 // ---------------------------------------------------------------------------
 
 pub async fn stack_task(
-    mut cmd_rx: mpsc::Receiver<Cmd>,
+    cmd_rx: mpsc::Receiver<Cmd>,
     q: Arc<SharedQueues>,
     local_v4: Ipv4Addr,
     local_v6: Option<Ipv6Addr>,
 ) {
+    stack_task_with_mtu(cmd_rx, q, local_v4, local_v6, MTU as usize).await;
+}
+
+pub async fn stack_task_with_mtu(
+    mut cmd_rx: mpsc::Receiver<Cmd>,
+    q: Arc<SharedQueues>,
+    local_v4: Ipv4Addr,
+    local_v6: Option<Ipv6Addr>,
+    mtu: usize,
+) {
     let iface_v4 = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(local_v4.into(), 32));
     let mut config = IfaceConfig::new(smoltcp::wire::HardwareAddress::Ip);
     config.random_seed = vp_common::now_millis();
-    let mut device = QueueDevice { q: q.clone() };
-    let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
+    let mut device = QueueDevice {
+        q: q.clone(),
+        mtu: mtu.clamp(576, 1500),
+    };
+    let mut iface = Interface::new(
+        config,
+        &mut device,
+        SmolInstant::from_millis(vp_common::now_millis() as i64),
+    );
     iface.update_ip_addrs(|addrs| {
         let _ = addrs.push(iface_v4);
         if let Some(v6) = local_v6 {
             let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6.into(), 128)));
         }
     });
+    // 预设默认路由，确保首包即走 UDP（如远端 DNS）或 TCP 时路由表已就绪
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1))
+        .ok();
+    if local_v6.is_some() {
+        iface
+            .routes_mut()
+            .add_default_ipv6_route(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1))
+            .ok();
+    }
     let mut sockets = SocketSet::new(vec![]);
     let mut sessions: HashMap<u64, Sess> = HashMap::new();
     let mut next_sess_id: u64 = 1;

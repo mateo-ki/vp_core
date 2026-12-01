@@ -28,7 +28,7 @@ use crate::h3_min::{
     decode_header_block, headers_frame, parse_frame,
 };
 use crate::ip_stack::{
-    Cmd, IpStackPacketConn, IpStackTcpStream, SessionInner, SharedQueues, stack_task,
+    Cmd, IpStackPacketConn, IpStackTcpStream, SessionInner, SharedQueues, stack_task_with_mtu,
 };
 
 const DEFAULT_CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
@@ -41,6 +41,8 @@ pub struct MasqueOutbound {
     core: Arc<MasqueCore>,
     direct: Arc<DirectOutbound>,
     udp: bool,
+    remote_dns_resolve: bool,
+    dns_servers: Vec<SocketAddr>,
 }
 
 impl MasqueOutbound {
@@ -49,15 +51,95 @@ impl MasqueOutbound {
             .map_err(|_| Error::Config("masque 出站必须在 tokio 运行时内构建".to_string()))?;
 
         let core = MasqueCore::init(cfg)?;
+        let mut dns_servers: Vec<SocketAddr> = cfg
+            .dns
+            .iter()
+            .filter_map(|s| {
+                let s = s.trim();
+                if let Ok(sa) = s.parse::<SocketAddr>() {
+                    Some(sa)
+                } else if let Ok(ip) = s.parse::<IpAddr>() {
+                    Some(SocketAddr::new(ip, 53))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if dns_servers.is_empty() {
+            dns_servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+        }
         Ok(Self {
             name: name.into(),
             core,
             direct: Arc::new(DirectOutbound::new(resolver, false)),
             udp: cfg.udp,
+            remote_dns_resolve: cfg.remote_dns_resolve,
+            dns_servers,
         })
     }
 
+    async fn resolve_via_tunnel(&self, domain: &str, port: u16) -> Result<SocketAddr> {
+        let server = self
+            .dns_servers
+            .iter()
+            .find(|s| s.is_ipv4())
+            .copied()
+            .unwrap_or(self.dns_servers[0]);
+        let dummy = DstAddr::ip(server.ip(), server.port());
+        let sess = Session::new_udp("masque-dns".into(), None, dummy.clone());
+        let mut pkt_conn = self.connect_packet(&sess, &dummy).await?;
+        let tx_id: u16 = (vp_common::now_millis() as u16) ^ 0x5a3c;
+        let query = vp_dns::wire::build_query(tx_id, domain, vp_dns::wire::QType::A);
+        let local = SocketAddr::new(IpAddr::V4(self.core.local_v4), 0);
+        // 隧道冷启动时可能仍在 QUIC 握手，短暂重发一次提高首包命中率
+        for attempt in 0..2 {
+            pkt_conn
+                .send(&vp_core::UdpPacket {
+                    src: local,
+                    dst: server,
+                    data: query.clone().into(),
+                })
+                .await?;
+            let wait = if attempt == 0 {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_millis(1800)
+            };
+            let res = tokio::time::timeout(wait, async {
+                loop {
+                    let resp = pkt_conn.recv().await?;
+                    if let Some(msg) = vp_dns::wire::parse_response(&resp.data) {
+                        if msg.id == tx_id {
+                            let ips = vp_dns::wire::extract_ips(&msg, vp_dns::wire::TYPE_A);
+                            if let Some((ip, _)) = ips.first() {
+                                return Ok::<Option<SocketAddr>, Error>(Some(SocketAddr::new(
+                                    *ip, port,
+                                )));
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+            })
+            .await;
+            if let Ok(Ok(Some(addr))) = res {
+                return Ok(addr);
+            }
+        }
+        Err(Error::Dns(format!("masque 隧道内 DNS 解析 {domain} 超时")))
+    }
+
     async fn resolve(&self, dst: &DstAddr) -> Result<SocketAddr> {
+        if let vp_common::Host::Domain(domain) = &dst.host {
+            if self.remote_dns_resolve {
+                match self.resolve_via_tunnel(domain, dst.port).await {
+                    Ok(sa) => return Ok(sa),
+                    Err(e) => {
+                        debug!("masque 远端 DNS 解析 {domain} 失败，回落本地解析: {e}");
+                    }
+                }
+            }
+        }
         self.direct
             .resolve(dst)
             .await?
@@ -83,6 +165,7 @@ impl Outbound for MasqueOutbound {
 
     async fn connect_stream(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn ProxyStream>> {
         let saddr = self.resolve(dst).await?;
+        debug!("masque connect_stream: {dst} -> {saddr}");
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<SessionInner>();
         self.core
             .cmd_tx
@@ -161,19 +244,17 @@ impl MasqueCore {
         let cfg_clone = cfg.clone();
         let queues_clone = queues.clone();
 
-        // 启动隧道网络维护任务与 smoltcp 栈任务
+        // 启动隧道网络维护任务与 smoltcp 栈任务（联动退出：MasqueCore 释放后自动终止重连循环）
         tokio::spawn(async move {
             let server = cfg_clone.server.clone();
             let port = cfg_clone.port;
+            let stack_mtu = (cfg_clone.mtu.unwrap_or(DEFAULT_MTU) as usize).min(1200);
             let queues_wire = queues_clone.clone();
 
-            // 持续维护底层 QUIC + HTTP/3 隧道连接
-            tokio::spawn(async move {
-                tunnel_supervision_loop(cfg_clone, queues_wire).await;
-            });
-
-            // 启动 smoltcp 用户态 IP 栈轮询
-            stack_task(cmd_rx, queues_clone, local_v4, local_v6).await;
+            tokio::select! {
+                _ = tunnel_supervision_loop(cfg_clone, queues_wire) => {}
+                _ = stack_task_with_mtu(cmd_rx, queues_clone, local_v4, local_v6, stack_mtu) => {}
+            }
             info!("masque 隧道栈任务正常退出 [{server}:{port}]");
         });
 
@@ -214,6 +295,8 @@ async fn run_tunnel_io(
     quarter_stream_id: u64,
 ) -> Result<()> {
     let mut drain_buf = vec![0u8; 4096];
+    // 隧道建连前用户态栈可能已排入 SYN，建连就绪后立刻排空一次
+    flush_tx_queue(&conn, &queues, quarter_stream_id);
 
     loop {
         tokio::select! {
@@ -234,7 +317,7 @@ async fn run_tunnel_io(
                         return Err(Error::Proto("masque CONNECT 流被对端关闭"));
                     }
                     Ok(Some(n)) => {
-                        debug!("masque 收到双向流后续数据 {n} 字节");
+                        debug!("masque 收到双向流后续数据 {n}B: {:02x?}", &drain_buf[..n.min(64)]);
                     }
                     Err(e) => {
                         return Err(Error::ProtoMsg(format!("masque CONNECT 流读取失败: {e}")));
@@ -370,15 +453,6 @@ async fn connect_masque_tunnel(
     // 1. 生成并加载客户端 mTLS 证书配置
     let quinn_client_cfg = build_quinn_client_config(cfg, sni)?;
 
-    let mut ep = quinn::Endpoint::client("[::]:0".parse().unwrap())
-        .or_else(|_| quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()))
-        .map_err(|e| {
-            Error::Io(std::io::Error::other(format!(
-                "创建 quinn 客户端端点失败: {e}"
-            )))
-        })?;
-    ep.set_default_client_config(quinn_client_cfg);
-
     // 支持域名解析与 IP 直接解析 (如 engage.cloudflareclient.com)
     let target = match format!("{}:{}", cfg.server, cfg.port).parse::<SocketAddr>() {
         Ok(addr) => addr,
@@ -399,11 +473,38 @@ async fn connect_masque_tunnel(
             })?,
     };
 
+    let bind_addr: SocketAddr = if target.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let tokio_sock = vp_transport::create_udp_socket(bind_addr).map_err(|e| {
+        Error::Io(std::io::Error::other(format!(
+            "创建 masque UDP 套接字失败: {e}"
+        )))
+    })?;
+    let std_sock = tokio_sock.into_std().map_err(Error::Io)?;
+    let mut ep = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        std_sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| {
+        Error::Io(std::io::Error::other(format!(
+            "创建 quinn 客户端端点失败: {e}"
+        )))
+    })?;
+    ep.set_default_client_config(quinn_client_cfg);
+
     let conn = ep
         .connect(target, sni)
         .map_err(|e| Error::ProtoMsg(format!("quic 发起连接失败: {e}")))?
         .await
         .map_err(|e| Error::ProtoMsg(format!("quic 握手失败: {e}")))?;
+
+    // 启动服务器单向流（CONTROL / QPACK）排空，避免关键流阻塞或触发 H3_CLOSED_CRITICAL_STREAM
+    crate::h3_min::spawn_uni_drainer(conn.clone());
 
     // 2. 发起 HTTP/3 控制流与 QPACK 流
     // 控制流: STREAM_CONTROL (0x00) + SETTINGS (0x04) 包含扩展 CONNECT 协议与 Datagram 协商
@@ -459,20 +560,34 @@ async fn connect_masque_tunnel(
     let h_frame = headers_frame(&headers);
     req_send.write_all(&h_frame).await.map_err(quic_err)?;
 
-    // 4. 等待对端返回响应 HEADERS 帧并校验状态码
-    let mut resp_buf = vec![0u8; 4096];
-    let n = req_recv.read(&mut resp_buf).await.map_err(quic_err)?;
-    let n = n.ok_or(Error::Proto("masque 握手时对端过早关闭流"))?;
-
-    let (frame_ty, payload, _) =
-        parse_frame(&resp_buf[..n]).ok_or(Error::Proto("masque 无法解析 HTTP/3 响应帧"))?;
-    if frame_ty != crate::h3_min::FRAME_HEADERS {
-        return Err(Error::ProtoMsg(format!(
-            "masque 预期 HEADERS 帧，收到帧类型 0x{frame_ty:x}"
-        )));
-    }
-
-    let decoded_headers = decode_header_block(&payload)?;
+    // 4. 等待对端返回响应 HEADERS 帧（增量读取并跳过 HTTP/3 GREASE/未知帧）并校验状态码
+    let mut resp_acc = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let decoded_headers = 'read_headers: loop {
+        while let Some((frame_ty, payload, consumed)) = parse_frame(&resp_acc) {
+            resp_acc.drain(..consumed);
+            if frame_ty == crate::h3_min::FRAME_HEADERS {
+                break 'read_headers decode_header_block(&payload)?;
+            }
+            if frame_ty == crate::h3_min::FRAME_DATA {
+                return Err(Error::Proto("masque 预期 HEADERS 帧，却收到 DATA 帧"));
+            }
+            // RFC 9114 §7.2.8: 忽略 HTTP/3 GREASE (0x1f*N + 0x21) 及未知帧类型，继续读后续帧
+            debug!(
+                "masque 跳过 HTTP/3 非 HEADERS 帧 (type=0x{frame_ty:x}, len={})",
+                payload.len()
+            );
+        }
+        let n = req_recv
+            .read(&mut chunk)
+            .await
+            .map_err(quic_err)?
+            .ok_or(Error::Proto("masque 握手时对端过早关闭流"))?;
+        resp_acc.extend_from_slice(&chunk[..n]);
+        if resp_acc.len() > 64 * 1024 {
+            return Err(Error::Proto("masque HTTP/3 响应帧过大"));
+        }
+    };
     let status_str = decoded_headers
         .iter()
         .find(|(k, _)| k == ":status")
@@ -486,6 +601,7 @@ async fn connect_masque_tunnel(
     }
 
     // 5. 发送全网段路由宣告 Capsule (Type 3)
+    debug!("masque CONNECT-IP 响应 headers: {decoded_headers:?}, qid={quarter_stream_id}");
     let route_capsule = build_route_advertisement_capsule();
     let mut data_frame = Vec::new();
     write_quic_varint(&mut data_frame, FRAME_DATA);
@@ -548,9 +664,19 @@ fn build_route_advertisement_capsule() -> Vec<u8> {
 // TLS 客户端认证与公钥钉选校验
 // ---------------------------------------------------------------------------
 
+fn strip_pem_base64(input: &str) -> String {
+    input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("-----BEGIN ") && !l.starts_with("-----END "))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 fn build_quinn_client_config(cfg: &MasqueCfg, _sni: &str) -> Result<quinn::ClientConfig> {
+    let priv_b64 = strip_pem_base64(cfg.private_key.trim());
     let priv_der = base64::engine::general_purpose::STANDARD
-        .decode(cfg.private_key.trim())
+        .decode(priv_b64)
         .map_err(|e| Error::Config(format!("masque private-key base64 格式无效: {e}")))?;
 
     // 转换 SEC1 到 PKCS#8（如果输入是 SEC1 ECPrivateKey）
@@ -579,12 +705,15 @@ fn build_quinn_client_config(cfg: &MasqueCfg, _sni: &str) -> Result<quinn::Clien
         rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8_bytes),
     );
 
-    let pinned_pub = if let Some(ref pub_b64) = cfg.public_key {
-        base64::engine::general_purpose::STANDARD
-            .decode(pub_b64.trim())
-            .ok()
-    } else {
-        None
+    let pinned_pub = match cfg.public_key.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let clean = strip_pem_base64(raw.trim());
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(clean)
+                .map_err(|e| Error::Config(format!("masque public-key base64 格式无效: {e}")))?;
+            Some(decoded)
+        }
+        _ => None,
     };
 
     let verifier = build_server_verifier(cfg.skip_cert_verify, pinned_pub)?;
@@ -614,34 +743,38 @@ fn build_quinn_client_config(cfg: &MasqueCfg, _sni: &str) -> Result<quinn::Clien
 
 #[derive(Debug)]
 struct MasqueCertVerifier {
-    /// 标准 webpki 校验器（证书链 + 主机名）；仅显式 skip_cert_verify 时为 None
+    /// 标准 webpki 校验器（证书链 + 主机名）；仅当显式 skip_cert_verify 或配置了 public-key 钉选时为 None
     inner: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
     pinned_pubkey: Option<Vec<u8>>,
+    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 /// 构造 MASQUE 服务器证书校验器。
-/// dangerous() 自定义校验器会整体替换 rustls 标准校验，因此：
-/// - 显式 skip_cert_verify 才无条件信任；
-/// - 缺省必须走标准 webpki 校验（证书链 + 主机名），pin 存在时再叠加钉选比对。
-///   此前缺省时直接放行，等于公网 MASQUE 节点默认零服务器校验（MITM 可劫持）。
+/// - 显式配置了 `public-key`（SPKI 公钥钉选）：直接以钉选公钥 + TLS 握手签名验证服务端身份，
+///   兼容 Cloudflare WARP MASQUE 等自签证书 + 伪装 SNI（如 www.speedtest.net）场景；
+/// - 显式 `skip_cert_verify: true`：跳过标准链校验；
+/// - 否则（既无钉选公钥也未跳过）：强制走标准 WebPKI 校验（证书链 + 主机名），杜绝无条件放行。
 fn build_server_verifier(
     skip_verify: bool,
     pinned_pubkey: Option<Vec<u8>>,
 ) -> Result<MasqueCertVerifier> {
-    let inner: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>> = if skip_verify {
-        None
-    } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Some(
-            rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-                .build()
-                .map_err(|e| Error::Config(format!("构建 webpki 证书校验器失败: {e}")))?,
-        )
-    };
+    let supported_algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    let inner: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>> =
+        if skip_verify || pinned_pubkey.is_some() {
+            None
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Some(
+                rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                    .build()
+                    .map_err(|e| Error::Config(format!("构建 webpki 证书校验器失败: {e}")))?,
+            )
+        };
     Ok(MasqueCertVerifier {
         inner,
         pinned_pubkey,
+        supported_algs,
     })
 }
 
@@ -654,8 +787,7 @@ impl rustls::client::danger::ServerCertVerifier for MasqueCertVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        // 无 inner = 用户显式 skip_cert_verify：跳过标准链校验；
-        // 但配置了钉选公钥时钉选依然强制生效（显式配置优先于跳过）
+        // 仅当既未配置钉选公钥也未 skip_cert_verify 时，走标准 WebPKI 链+主机名校验
         if let Some(inner) = &self.inner {
             inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
         }
@@ -692,6 +824,9 @@ impl rustls::client::danger::ServerCertVerifier for MasqueCertVerifier {
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         match &self.inner {
             Some(v) => v.verify_tls12_signature(message, cert, dss),
+            None if self.pinned_pubkey.is_some() => {
+                rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
+            }
             None => Ok(rustls::client::danger::HandshakeSignatureValid::assertion()),
         }
     }
@@ -704,6 +839,9 @@ impl rustls::client::danger::ServerCertVerifier for MasqueCertVerifier {
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         match &self.inner {
             Some(v) => v.verify_tls13_signature(message, cert, dss),
+            None if self.pinned_pubkey.is_some() => {
+                rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
+            }
             None => Ok(rustls::client::danger::HandshakeSignatureValid::assertion()),
         }
     }
@@ -711,11 +849,7 @@ impl rustls::client::danger::ServerCertVerifier for MasqueCertVerifier {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         match &self.inner {
             Some(v) => v.supported_verify_schemes(),
-            None => vec![
-                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-                rustls::SignatureScheme::ED25519,
-                rustls::SignatureScheme::RSA_PSS_SHA256,
-            ],
+            None => self.supported_algs.supported_schemes(),
         }
     }
 }
@@ -870,5 +1004,27 @@ mod tests {
             rustls::pki_types::UnixTime::now(),
         );
         assert!(res.is_err(), "钉选公钥不匹配必须拒绝");
+    }
+
+    #[test]
+    fn test_masque_verifier_pin_match_accepts_without_skip_verify() {
+        // 典型 masque-converter 导出：skip_cert_verify=false + public-key 钉选 + 伪装 SNI
+        let ck =
+            rcgen::generate_simple_self_signed(vec!["consumer-masque.cloudflareclient.com".into()])
+                .expect("生成自签名证书失败");
+        let spki_der = ck.key_pair.public_key_der();
+        let cert = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
+        let v = build_server_verifier(false, Some(spki_der)).unwrap();
+        let res = v.verify_server_cert(
+            &cert,
+            &[],
+            &dns_name("www.speedtest.net"),
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        );
+        assert!(
+            res.is_ok(),
+            "钉选公钥匹配时应放行自签证书与伪装 SNI: {res:?}"
+        );
     }
 }

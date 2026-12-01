@@ -598,13 +598,17 @@ impl SsInbound {
         self.user_manager.as_ref()
     }
 
-    /// ss UDP 服务端：每包独立 salt；client→target 直连转发；回包重新加密
+    /// ss UDP 服务端：兼容传统 AEAD UDP 与 SIP022 2022 UDP；client→target 直连转发；回包重新加密
     #[allow(clippy::type_complexity)]
     async fn serve_udp(self: Arc<Self>, sock: tokio::net::UdpSocket) -> Result<()> {
         use std::collections::HashMap;
         let sock = Arc::new(sock);
         let mut buf = vec![0u8; 65535];
-        let nat: Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, Arc<tokio::net::UdpSocket>>>> =
+        struct UdpNatEntry {
+            target: Arc<tokio::net::UdpSocket>,
+            client_sid: Arc<std::sync::Mutex<[u8; 8]>>,
+        }
+        let nat: Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, UdpNatEntry>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         loop {
             let Ok((n, from)) = sock.recv_from(&mut buf).await else {
@@ -616,42 +620,37 @@ impl SsInbound {
                     continue;
                 }
             }
-            let salt_len = self.cipher.salt_len();
-            if n <= salt_len {
-                continue;
-            }
-            let salt = &buf[..salt_len];
-            let chunk = &buf[salt_len..n];
+            let raw = &buf[..n];
 
             // 尝试单端口多用户 PSK 解密
-            let mut matched_udp: Option<(Option<Arc<vp_core::UserAccount>>, Vec<u8>, Vec<u8>)> =
-                None;
+            let mut matched_udp: Option<(
+                Option<Arc<vp_core::UserAccount>>,
+                Vec<u8>,
+                Option<[u8; 8]>,
+                DstAddr,
+                Vec<u8>,
+            )> = None;
             if !self.user_keys.is_empty() {
                 for (user, k) in &self.user_keys {
                     if user.is_quota_exceeded() {
                         continue;
                     }
-                    let Ok(sub) = self.cipher.subkey(k, salt) else {
-                        continue;
-                    };
-                    let Ok(mut codec) = AeadChunkCodec::new(&self.cipher, &sub) else {
-                        continue;
-                    };
-                    if let Some(Ok((plain, _))) = codec.try_open_chunk(chunk) {
+                    if let Ok((client_sid, dst, payload)) =
+                        crate::udp_out::ss_decode_client_udp_dgram(&self.cipher, k, raw)
+                    {
                         user.add_up(n as u64);
-                        matched_udp = Some((Some(user.clone()), k.clone(), plain.to_vec()));
+                        matched_udp =
+                            Some((Some(user.clone()), k.clone(), client_sid, dst, payload));
                         break;
                     }
                 }
-            } else if let Ok(sub) = self.cipher.subkey(&self.key, salt) {
-                if let Ok(mut codec) = AeadChunkCodec::new(&self.cipher, &sub) {
-                    if let Some(Ok((plain, _))) = codec.try_open_chunk(chunk) {
-                        matched_udp = Some((None, self.key.clone(), plain.to_vec()));
-                    }
-                }
+            } else if let Ok((client_sid, dst, payload)) =
+                crate::udp_out::ss_decode_client_udp_dgram(&self.cipher, &self.key, raw)
+            {
+                matched_udp = Some((None, self.key.clone(), client_sid, dst, payload));
             }
 
-            let (matched_user, use_key, plain) = match matched_udp {
+            let (matched_user, use_key, client_sid_opt, dst, payload) = match matched_udp {
                 Some(m) => m,
                 None => continue,
             };
@@ -660,23 +659,38 @@ impl SsInbound {
                 g.mark_authenticated(from.ip());
             }
 
-            let Ok((dst, used)) = decode_socks_addr(&plain) else {
-                continue;
-            };
-            let payload = plain[used..].to_vec();
-
             // 客户端 → 目标 socket（每客户端一个，惰性创建；锁内不做 await）
-            let existing = nat.lock().unwrap().get(&from).cloned();
-            let (target, is_new) = match existing {
-                Some(t) => (t, false),
+            let existing = nat.lock().unwrap().get(&from).map(|e| {
+                if let Some(csid) = client_sid_opt {
+                    *e.client_sid.lock().unwrap() = csid;
+                }
+                e.target.clone()
+            });
+            let (target, is_new, client_sid_slot) = match existing {
+                Some(t) => (t, false, None),
                 None => {
-                    let t = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
-                    let mut nat = nat.lock().unwrap();
-                    match nat.get(&from) {
-                        Some(prev) => (prev.clone(), false), // 并发竞争：他方先插入
+                    let t = Arc::new(vp_transport::create_udp_socket(
+                        "0.0.0.0:0".parse().unwrap(),
+                    )?);
+                    let sid_slot =
+                        Arc::new(std::sync::Mutex::new(client_sid_opt.unwrap_or([0u8; 8])));
+                    let mut nat_g = nat.lock().unwrap();
+                    match nat_g.get(&from) {
+                        Some(prev) => {
+                            if let Some(csid) = client_sid_opt {
+                                *prev.client_sid.lock().unwrap() = csid;
+                            }
+                            (prev.target.clone(), false, None)
+                        }
                         None => {
-                            nat.insert(from, t.clone());
-                            (t, true)
+                            nat_g.insert(
+                                from,
+                                UdpNatEntry {
+                                    target: t.clone(),
+                                    client_sid: sid_slot.clone(),
+                                },
+                            );
+                            (t, true, Some(sid_slot))
                         }
                     }
                 }
@@ -691,8 +705,12 @@ impl SsInbound {
                 let client = from;
                 let return_user = matched_user.clone();
                 let self_gate = self.gate.clone();
+                let client_sid_slot = client_sid_slot.unwrap();
+                let mut server_sid = [0u8; 8];
+                vp_common::rand_bytes(&mut server_sid);
                 tokio::spawn(async move {
                     let mut rbuf = [0u8; 65535];
+                    let mut server_pid: u64 = 0;
                     loop {
                         let recv = match tokio::time::timeout(
                             std::time::Duration::from_secs(300),
@@ -714,20 +732,20 @@ impl SsInbound {
                                 vp_core::RrlDecision::Allow | vp_core::RrlDecision::Slip => {}
                             }
                         }
-                        // 回包：[salt][chunk(socks addr + payload)]
-                        let mut plain = Vec::with_capacity(rn + 24);
-                        encode_socks_addr(&DstAddr::ip(rfrom.ip(), rfrom.port()), &mut plain);
-                        plain.extend_from_slice(&rbuf[..rn]);
-                        let mut salt = vec![0u8; cipher.salt_len()];
-                        vp_common::rand_bytes(&mut salt);
-                        let Ok(sub) = cipher.subkey(&key, &salt) else {
+                        let csid = *client_sid_slot.lock().unwrap();
+                        let pid = server_pid;
+                        server_pid = server_pid.wrapping_add(1);
+                        let Ok(dgram) = crate::udp_out::ss_encode_server_udp_dgram(
+                            &cipher,
+                            &key,
+                            server_sid,
+                            pid,
+                            csid,
+                            &DstAddr::ip(rfrom.ip(), rfrom.port()),
+                            &rbuf[..rn],
+                        ) else {
                             continue;
                         };
-                        let Ok(mut codec) = AeadChunkCodec::new(&cipher, &sub) else {
-                            continue;
-                        };
-                        let mut dgram = salt;
-                        codec.seal_chunk_into(&plain, &mut dgram);
                         let _ = sock2.send_to(&dgram, client).await;
                     }
                     nat2.lock().unwrap().remove(&client);

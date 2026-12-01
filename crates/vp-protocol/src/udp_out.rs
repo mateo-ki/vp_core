@@ -178,47 +178,158 @@ impl PacketConn for Socks5PacketConn {
 }
 
 // ---------------------------------------------------------------------------
-// Shadowsocks UDP（每包独立 salt）
+// Shadowsocks UDP（传统 AEAD：每包独立 salt + 零 nonce；SIP022：会话头 + 时间戳）
 // ---------------------------------------------------------------------------
 
-/// SS UDP 数据报编码：明文 [socks addr][payload] 整体一个分块，每包独立 salt
-fn ss_encode_udp_dgram(
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const SS2022_HEADER_CLIENT: u8 = 0;
+const SS2022_HEADER_SERVER: u8 = 1;
+const SS2022_TIMESTAMP_WINDOW_SECS: u64 = 30;
+
+pub(crate) fn unix_timestamp_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 编码客户端 UDP 数据报：兼容传统 AEAD UDP（SIP003）与 Shadowsocks 2022 UDP（SIP022）
+pub(crate) fn ss_encode_client_udp_dgram(
     cipher: &vp_crypto::ss::Cipher,
     key: &[u8],
+    session_id: [u8; 8],
+    packet_id: u64,
     pkt: &UdpPacket,
-    _server: std::net::SocketAddr,
 ) -> Result<Vec<u8>> {
-    let mut plain = Vec::with_capacity(pkt.data.len() + 24);
+    let mut addr_payload = Vec::with_capacity(pkt.data.len() + 24);
     encode_socks_addr(
         &DstAddr {
             host: vp_common::Host::Ip(pkt.dst.ip()),
             port: pkt.dst.port(),
         },
-        &mut plain,
+        &mut addr_payload,
     );
-    plain.extend_from_slice(&pkt.data);
+    addr_payload.extend_from_slice(&pkt.data);
 
-    let mut salt = vec![0u8; cipher.salt_len()];
-    vp_common::rand_bytes(&mut salt);
-    let sub = cipher.subkey(key, &salt)?;
-    let mut codec = vp_crypto::ss::AeadChunkCodec::new(cipher, &sub)?;
-    let mut dgram = salt;
-    codec.seal_chunk_into(&plain, &mut dgram);
-    Ok(dgram)
+    if cipher.is_2022 {
+        let mut body = Vec::with_capacity(11 + addr_payload.len());
+        body.push(SS2022_HEADER_CLIENT);
+        body.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes()); // padding_len = 0
+        body.extend_from_slice(&addr_payload);
+        cipher.seal_udp_2022(key, session_id, packet_id, &body)
+    } else {
+        cipher.seal_udp_legacy(key, &addr_payload)
+    }
 }
 
-/// SS UDP 直发句柄：每包独立 salt 无共享状态，NAT 命中时绕过 mpsc 队列
+/// 解码服务端返回的 UDP 数据报（传统 AEAD UDP 与 SIP022 UDP）
+pub(crate) fn ss_decode_server_udp_dgram(
+    cipher: &vp_crypto::ss::Cipher,
+    key: &[u8],
+    expected_client_sid: [u8; 8],
+    raw: &[u8],
+) -> Result<(DstAddr, Vec<u8>)> {
+    if cipher.is_2022 {
+        let (_remote_sid, _remote_pid, body) = cipher.open_udp_2022(key, raw)?;
+        // [type 1][ts 8][client_session_id 8][padding_len 2][padding...][socks_addr][payload]
+        if body.len() < 19 || body[0] != SS2022_HEADER_SERVER {
+            return Err(Error::Proto("ss2022 udp: 响应头非法"));
+        }
+        let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
+        if unix_timestamp_secs().abs_diff(ts) > SS2022_TIMESTAMP_WINDOW_SECS {
+            return Err(Error::Proto("ss2022 udp: 响应时间戳超窗"));
+        }
+        if body[9..17] != expected_client_sid {
+            return Err(Error::Proto("ss2022 udp: client_session_id 不匹配"));
+        }
+        let pad_len = u16::from_be_bytes([body[17], body[18]]) as usize;
+        let addr_start = 19 + pad_len;
+        if body.len() < addr_start {
+            return Err(Error::Proto("ss2022 udp: padding 越界"));
+        }
+        let (src, used) = decode_socks_addr(&body[addr_start..])?;
+        Ok((src, body[addr_start + used..].to_vec()))
+    } else {
+        let plain = cipher.open_udp_legacy(key, raw)?;
+        let (src, used) = decode_socks_addr(&plain)?;
+        Ok((src, plain[used..].to_vec()))
+    }
+}
+
+/// 解码客户端发来的 UDP 数据报（供 SsInbound 服务端复用）
+pub(crate) fn ss_decode_client_udp_dgram(
+    cipher: &vp_crypto::ss::Cipher,
+    key: &[u8],
+    raw: &[u8],
+) -> Result<(Option<[u8; 8]>, DstAddr, Vec<u8>)> {
+    if cipher.is_2022 {
+        let (client_sid, _pid, body) = cipher.open_udp_2022(key, raw)?;
+        // [type 0][ts 8][padding_len 2][padding...][socks_addr][payload]
+        if body.len() < 11 || body[0] != SS2022_HEADER_CLIENT {
+            return Err(Error::Proto("ss2022 udp: 请求头非法"));
+        }
+        let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
+        if unix_timestamp_secs().abs_diff(ts) > SS2022_TIMESTAMP_WINDOW_SECS {
+            return Err(Error::Proto("ss2022 udp: 请求时间戳超窗"));
+        }
+        let pad_len = u16::from_be_bytes([body[9], body[10]]) as usize;
+        let addr_start = 11 + pad_len;
+        if body.len() < addr_start {
+            return Err(Error::Proto("ss2022 udp: padding 越界"));
+        }
+        let (dst, used) = decode_socks_addr(&body[addr_start..])?;
+        Ok((Some(client_sid), dst, body[addr_start + used..].to_vec()))
+    } else {
+        let plain = cipher.open_udp_legacy(key, raw)?;
+        let (dst, used) = decode_socks_addr(&plain)?;
+        Ok((None, dst, plain[used..].to_vec()))
+    }
+}
+
+/// 编码服务端回包的 UDP 数据报（供 SsInbound 服务端复用）
+pub(crate) fn ss_encode_server_udp_dgram(
+    cipher: &vp_crypto::ss::Cipher,
+    key: &[u8],
+    server_sid: [u8; 8],
+    server_pid: u64,
+    client_sid: [u8; 8],
+    src_addr: &DstAddr,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let mut addr_payload = Vec::with_capacity(payload.len() + 24);
+    encode_socks_addr(src_addr, &mut addr_payload);
+    addr_payload.extend_from_slice(payload);
+
+    if cipher.is_2022 {
+        let mut body = Vec::with_capacity(19 + addr_payload.len());
+        body.push(SS2022_HEADER_SERVER);
+        body.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+        body.extend_from_slice(&client_sid);
+        body.extend_from_slice(&0u16.to_be_bytes()); // padding_len = 0
+        body.extend_from_slice(&addr_payload);
+        cipher.seal_udp_2022(key, server_sid, server_pid, &body)
+    } else {
+        cipher.seal_udp_legacy(key, &addr_payload)
+    }
+}
+
+/// SS UDP 直发句柄：NAT 命中时绕过 mpsc 队列，共享会话 ID 与单调 packet_id
 struct SsSendHandle {
     sock: Arc<UdpSocket>,
     cipher: vp_crypto::ss::Cipher,
     key: Vec<u8>,
     server: std::net::SocketAddr,
+    session_id: [u8; 8],
+    packet_id: Arc<AtomicU64>,
 }
 
 #[async_trait]
 impl PacketSend for SsSendHandle {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
-        let dgram = ss_encode_udp_dgram(&self.cipher, &self.key, pkt, self.server)?;
+        let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
+        let dgram = ss_encode_client_udp_dgram(&self.cipher, &self.key, self.session_id, pid, pkt)?;
         self.sock.send_to(&dgram, self.server).await?;
         Ok(())
     }
@@ -229,6 +340,8 @@ pub struct SsUdpConn {
     cipher: vp_crypto::ss::Cipher,
     key: Vec<u8>,
     server: std::net::SocketAddr,
+    session_id: [u8; 8],
+    packet_id: Arc<AtomicU64>,
     recv_state: Mutex<()>,
 }
 
@@ -240,12 +353,21 @@ impl SsUdpConn {
         key: Vec<u8>,
     ) -> Result<Self> {
         let server = vp_transport::resolve_node_addrs(server_host, server_port).await?[0];
-        let sock = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap())?;
+        let bind_addr: std::net::SocketAddr = if server.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        let sock = vp_transport::create_udp_socket(bind_addr)?;
+        let mut session_id = [0u8; 8];
+        vp_common::rand_bytes(&mut session_id);
         Ok(SsUdpConn {
             sock: Arc::new(sock),
             cipher,
             key,
             server,
+            session_id,
+            packet_id: Arc::new(AtomicU64::new(0)),
             recv_state: Mutex::new(()),
         })
     }
@@ -254,7 +376,8 @@ impl SsUdpConn {
 #[async_trait]
 impl PacketConn for SsUdpConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
-        let dgram = ss_encode_udp_dgram(&self.cipher, &self.key, pkt, self.server)?;
+        let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
+        let dgram = ss_encode_client_udp_dgram(&self.cipher, &self.key, self.session_id, pid, pkt)?;
         self.sock.send_to(&dgram, self.server).await?;
         Ok(())
     }
@@ -265,6 +388,8 @@ impl PacketConn for SsUdpConn {
             cipher: self.cipher.clone(),
             key: self.key.clone(),
             server: self.server,
+            session_id: self.session_id,
+            packet_id: self.packet_id.clone(),
         }))
     }
 
@@ -273,23 +398,9 @@ impl PacketConn for SsUdpConn {
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, _) = self.sock.recv_from(&mut buf).await?;
-            let salt_len = self.cipher.salt_len();
-            if n <= salt_len {
-                continue;
-            }
-            let salt = buf[..salt_len].to_vec();
-            let sub = match self.cipher.subkey(&self.key, &salt) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let mut codec = match vp_crypto::ss::AeadChunkCodec::new(&self.cipher, &sub) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let Some(Ok((plain, _))) = codec.try_open_chunk(&buf[salt_len..n]) else {
-                continue;
-            };
-            let Ok((src, used)) = decode_socks_addr(&plain) else {
+            let Ok((src, payload)) =
+                ss_decode_server_udp_dgram(&self.cipher, &self.key, self.session_id, &buf[..n])
+            else {
                 continue;
             };
             return Ok(UdpPacket {
@@ -301,7 +412,7 @@ impl PacketConn for SsUdpConn {
                     src.port,
                 ),
                 dst: self.sock.local_addr()?,
-                data: plain[used..].to_vec().into(),
+                data: payload.into(),
             });
         }
     }

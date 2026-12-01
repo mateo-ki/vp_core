@@ -125,6 +125,7 @@ rules:
 # ---- vpcore 客户端（方向 B → mihomo 服务端）----
 # B-naive / B-brook：mihomo 无对应监听，指向 vpcore 服务端 18513/18514 作内核自洽校验
 write("vpcore_client.yaml", f"""mixed-port: 18700
+external-controller: 127.0.0.1:19098
 mode: rule
 log-level: warning
 proxies:

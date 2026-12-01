@@ -239,6 +239,72 @@ async fn ss_udp_loopback() {
 }
 
 #[tokio::test]
+async fn ss2022_udp_loopback_all_ciphers() {
+    use base64::Engine as _;
+    use vp_config::SsCfg;
+    use vp_protocol::ss::{SsInbound, SsOutbound};
+
+    let echo = spawn_udp_echo().await;
+    for (cipher, key_len) in [
+        ("2022-blake3-aes-128-gcm", 16usize),
+        ("2022-blake3-aes-256-gcm", 32usize),
+        ("2022-blake3-chacha20-poly1305", 32usize),
+    ] {
+        let mut raw_key = vec![0u8; key_len];
+        for (idx, b) in raw_key.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_add(11);
+        }
+        let password = base64::engine::general_purpose::STANDARD.encode(&raw_key);
+
+        let ctx = InboundCtx {
+            router: Arc::new(crate::noop_router()),
+            stats: Arc::new(Stats::default()),
+            conns: Arc::new(ConnTable::new()),
+        };
+        let server = SsInbound::new("127.0.0.1", 0, "ss22-u", cipher, &password).unwrap();
+        let port = Arc::new(server).start(ctx).await.unwrap();
+
+        let out = SsOutbound::new(&SsCfg {
+            server: "127.0.0.1".into(),
+            port,
+            cipher: cipher.into(),
+            password: password.clone(),
+            udp: true,
+            plugin: None,
+            plugin_opts: None,
+        })
+        .unwrap();
+        let sess = vp_core::Session::new_udp(
+            "t".into(),
+            None,
+            vp_common::DstAddr::ip(echo.ip(), echo.port()),
+        );
+        let mut conn = out
+            .connect_packet(&sess, &vp_common::DstAddr::ip(echo.ip(), echo.port()))
+            .await
+            .unwrap();
+
+        for msg in [&b"ss22-first"[..], b"ss22-second-longer-payload"] {
+            conn.send(&vp_core::UdpPacket {
+                src: "127.0.0.1:0".parse().unwrap(),
+                dst: echo,
+                data: msg.to_vec().into(),
+            })
+            .await
+            .unwrap();
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(5), conn.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{cipher} UDP 回包超时"))
+                .unwrap();
+            let mut expected = b"echo:".to_vec();
+            expected.extend_from_slice(msg);
+            assert_eq!(&resp.data[..], &expected[..], "{cipher} 回包内容不匹配");
+            assert_eq!(resp.src, echo, "{cipher} 回包源地址不匹配");
+        }
+    }
+}
+
+#[tokio::test]
 async fn socks5_outbound_udp_via_mixed() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("debug")

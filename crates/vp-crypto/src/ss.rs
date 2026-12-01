@@ -1,6 +1,8 @@
 //! Shadowsocks 密码套件：legacy AEAD 与 2022-blake3。
 
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit, generic_array::GenericArray};
 use base64::Engine;
+use chacha20poly1305::{XChaCha20Poly1305, XNonce, aead::Aead};
 use hkdf::Hkdf;
 use md5::{Digest, Md5};
 use sha1::Sha1;
@@ -98,6 +100,155 @@ impl Cipher {
     pub fn aead(&self, key: &[u8]) -> Result<AnyAead> {
         AnyAead::new(self.kind, key)
     }
+
+    /// 传统 AEAD UDP 单包加密（SIP003）：`[salt][AEAD(subkey, nonce=0, plain)]`
+    pub fn seal_udp_legacy(&self, key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        let salt_len = self.salt_len();
+        let mut salt = vec![0u8; salt_len];
+        vp_common::rand_bytes(&mut salt);
+        let sub = self.subkey(key, &salt)?;
+        let aead = self.aead(&sub)?;
+        let ct = aead.seal_nonce(&[0u8; 12], plain, b"");
+        let mut out = Vec::with_capacity(salt_len + ct.len());
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// 传统 AEAD UDP 单包解密（SIP003）：输入完整 UDP 数据报 `[salt][ct+tag]`
+    pub fn open_udp_legacy(&self, key: &[u8], pkt: &[u8]) -> Result<Vec<u8>> {
+        let salt_len = self.salt_len();
+        if pkt.len() <= salt_len + self.tag_len() {
+            return Err(Error::Proto("ss udp: 数据报过短"));
+        }
+        let salt = &pkt[..salt_len];
+        let sub = self.subkey(key, salt)?;
+        let aead = self.aead(&sub)?;
+        aead.open_nonce(&[0u8; 12], &pkt[salt_len..], b"")
+    }
+
+    /// SIP022 UDP 单包加密：
+    /// - `2022-blake3-aes-128/256-gcm`: `[AES-ECB(PSK, sid||pid)][AEAD(subkey(sid), nonce=sid[4..8]||pid, body)]`
+    /// - `2022-blake3-chacha20-poly1305`: `[nonce 24B][XChaCha20-Poly1305(PSK, nonce, sid||pid||body)]`
+    pub fn seal_udp_2022(
+        &self,
+        key: &[u8],
+        session_id: [u8; 8],
+        packet_id: u64,
+        body: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut sep = [0u8; 16];
+        sep[..8].copy_from_slice(&session_id);
+        sep[8..16].copy_from_slice(&packet_id.to_be_bytes());
+
+        match self.kind {
+            AeadKind::Aes128Gcm | AeadKind::Aes256Gcm => {
+                let sub = self.subkey(key, &session_id)?;
+                let aead = self.aead(&sub)?;
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&sep[4..16]);
+                let ct = aead.seal_nonce(&nonce, body, b"");
+                aes_ecb_encrypt_block(self.kind, key, &mut sep)?;
+                let mut out = Vec::with_capacity(16 + ct.len());
+                out.extend_from_slice(&sep);
+                out.extend_from_slice(&ct);
+                Ok(out)
+            }
+            AeadKind::ChaCha20Poly1305 => {
+                let cipher = XChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|_| Error::Config("ss2022 chacha 密钥长度非法".into()))?;
+                let mut nonce = [0u8; 24];
+                vp_common::rand_bytes(&mut nonce);
+                let mut plain = Vec::with_capacity(16 + body.len());
+                plain.extend_from_slice(&sep);
+                plain.extend_from_slice(body);
+                let ct = cipher
+                    .encrypt(XNonce::from_slice(&nonce), plain.as_slice())
+                    .map_err(|_| Error::Proto("ss2022 xchacha 加密失败"))?;
+                let mut out = Vec::with_capacity(24 + ct.len());
+                out.extend_from_slice(&nonce);
+                out.extend_from_slice(&ct);
+                Ok(out)
+            }
+        }
+    }
+
+    /// SIP022 UDP 单包解密：返回 `(session_id, packet_id, body)`
+    pub fn open_udp_2022(&self, key: &[u8], pkt: &[u8]) -> Result<([u8; 8], u64, Vec<u8>)> {
+        match self.kind {
+            AeadKind::Aes128Gcm | AeadKind::Aes256Gcm => {
+                if pkt.len() < 16 + self.tag_len() {
+                    return Err(Error::Proto("ss2022 udp: 数据报过短"));
+                }
+                let mut sep = [0u8; 16];
+                sep.copy_from_slice(&pkt[..16]);
+                aes_ecb_decrypt_block(self.kind, key, &mut sep)?;
+                let mut sid = [0u8; 8];
+                sid.copy_from_slice(&sep[..8]);
+                let pid = u64::from_be_bytes(sep[8..16].try_into().unwrap());
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&sep[4..16]);
+                let sub = self.subkey(key, &sid)?;
+                let aead = self.aead(&sub)?;
+                let body = aead.open_nonce(&nonce, &pkt[16..], b"")?;
+                Ok((sid, pid, body))
+            }
+            AeadKind::ChaCha20Poly1305 => {
+                if pkt.len() < 24 + 16 + self.tag_len() {
+                    return Err(Error::Proto("ss2022 chacha udp: 数据报过短"));
+                }
+                let cipher = XChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|_| Error::Config("ss2022 chacha 密钥长度非法".into()))?;
+                let nonce = XNonce::from_slice(&pkt[..24]);
+                let plain = cipher
+                    .decrypt(nonce, &pkt[24..])
+                    .map_err(|_| Error::Proto("ss2022 chacha udp: 解密失败"))?;
+                if plain.len() < 16 {
+                    return Err(Error::Proto("ss2022 chacha udp: 头部过短"));
+                }
+                let mut sid = [0u8; 8];
+                sid.copy_from_slice(&plain[..8]);
+                let pid = u64::from_be_bytes(plain[8..16].try_into().unwrap());
+                Ok((sid, pid, plain[16..].to_vec()))
+            }
+        }
+    }
+}
+
+fn aes_ecb_encrypt_block(kind: AeadKind, key: &[u8], block: &mut [u8; 16]) -> Result<()> {
+    let b = GenericArray::from_mut_slice(block);
+    match kind {
+        AeadKind::Aes128Gcm => {
+            let c = aes::Aes128::new_from_slice(key)
+                .map_err(|_| Error::Config("AES-128 密钥长度非法".into()))?;
+            c.encrypt_block(b);
+        }
+        AeadKind::Aes256Gcm => {
+            let c = aes::Aes256::new_from_slice(key)
+                .map_err(|_| Error::Config("AES-256 密钥长度非法".into()))?;
+            c.encrypt_block(b);
+        }
+        AeadKind::ChaCha20Poly1305 => return Err(Error::Proto("非 AES 套件")),
+    }
+    Ok(())
+}
+
+fn aes_ecb_decrypt_block(kind: AeadKind, key: &[u8], block: &mut [u8; 16]) -> Result<()> {
+    let b = GenericArray::from_mut_slice(block);
+    match kind {
+        AeadKind::Aes128Gcm => {
+            let c = aes::Aes128::new_from_slice(key)
+                .map_err(|_| Error::Config("AES-128 密钥长度非法".into()))?;
+            c.decrypt_block(b);
+        }
+        AeadKind::Aes256Gcm => {
+            let c = aes::Aes256::new_from_slice(key)
+                .map_err(|_| Error::Config("AES-256 密钥长度非法".into()))?;
+            c.decrypt_block(b);
+        }
+        AeadKind::ChaCha20Poly1305 => return Err(Error::Proto("非 AES 套件")),
+    }
+    Ok(())
 }
 
 /// OpenSSL EVP_BytesToKey（MD5，无 salt）：legacy shadowsocks 密钥推导
@@ -329,6 +480,42 @@ mod tests {
         let mut mac = <hmac::Hmac<Sha1> as hmac::Mac>::new_from_slice(b"key").unwrap();
         mac.update(b"data");
         assert_eq!(mac.finalize().into_bytes().len(), 20);
+    }
+
+    #[test]
+    fn udp_legacy_roundtrip_all_ciphers() {
+        for name in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let c = Cipher::parse(name).unwrap();
+            let key = c.derive_key("passw0rd").unwrap();
+            let msg = b"\x01\x7f\x00\x00\x01\x00\x35hello-legacy-udp";
+            let pkt = c.seal_udp_legacy(&key, msg).unwrap();
+            // 传统 AEAD UDP 无 2B 长度块：总长 = salt_len + msg.len() + 16B tag
+            assert_eq!(pkt.len(), c.salt_len() + msg.len() + 16);
+            let pt = c.open_udp_legacy(&key, &pkt).unwrap();
+            assert_eq!(pt, msg);
+        }
+    }
+
+    #[test]
+    fn udp_2022_roundtrip_all_ciphers() {
+        for name in [
+            "2022-blake3-aes-128-gcm",
+            "2022-blake3-aes-256-gcm",
+            "2022-blake3-chacha20-poly1305",
+        ] {
+            let c = Cipher::parse(name).unwrap();
+            let raw_key = vec![0x42u8; c.key_len()];
+            let psk = base64::engine::general_purpose::STANDARD.encode(&raw_key);
+            let key = c.derive_key(&psk).unwrap();
+            let sid = [1, 2, 3, 4, 5, 6, 7, 8];
+            let pid = 42u64;
+            let body = b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00payload-2022";
+            let pkt = c.seal_udp_2022(&key, sid, pid, body).unwrap();
+            let (got_sid, got_pid, got_body) = c.open_udp_2022(&key, &pkt).unwrap();
+            assert_eq!(got_sid, sid);
+            assert_eq!(got_pid, pid);
+            assert_eq!(got_body, body);
+        }
     }
 }
 

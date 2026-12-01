@@ -20,7 +20,7 @@ PY="$(command -v python3 || command -v python)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # ---- 预检：端口残留（AGENTS 纪律：残留实例曾污染测试结果）----
-for port in 17880 17899 18501 18601 18700 18999 19090 19099; do
+for port in 17880 17899 18501 18601 18700 18999 19090 19098 19099; do
   if command -v netstat >/dev/null 2>&1 && netstat -an 2>/dev/null | grep -q "[:.]${port}[[:space:]].*LISTEN"; then
     echo "✗ 端口 $port 已被占用（残留实例），先清点 netstat -ano 并精确清理"
     exit 2
@@ -36,10 +36,10 @@ report() {
 }
 
 "$PY" "$SCRIPT_DIR/echo_204.py" 18999 & TARGET_PID=$!
-A_VP_PID=""; A_MH_PID=""; B_MH_PID=""; B_VP_PID=""
+A_VP_PID=""; A_MH_PID=""; B_MH_PID=""; B_VP_PID=""; B_VP_CLI_PID=""
 cleanup() {
   # 按 PID 精确清理（禁用过宽的 CommandLine 模糊匹配 —— 历史误杀教训）
-  for p in "${A_VP_PID:-}" "${A_MH_PID:-}" "${B_MH_PID:-}" "${B_VP_PID:-}" "${TARGET_PID:-}"; do
+  for p in "${A_VP_PID:-}" "${A_MH_PID:-}" "${B_MH_PID:-}" "${B_VP_PID:-}" "${B_VP_CLI_PID:-}" "${TARGET_PID:-}"; do
     [ -n "$p" ] && kill "$p" 2>/dev/null && wait "$p" 2>/dev/null
   done
 }
@@ -84,6 +84,17 @@ for node in A-socks A-http A-ss A-ss22 A-vmess A-vless A-trojan A-anytls A-mieru
   report "$([ "$code" = 204 ] && echo 0 || echo 1)" "A/$node → HTTP $code"
 done
 
+# 方向 A 原生 UDP 互通回归（mihomo 客户端 → vpcore SS/SS2022 服务端）
+for node in A-ss A-ss22; do
+  curl -s --noproxy "" -X PUT -H 'Content-Type: application/json' \
+    -d "{\"name\":\"$node\"}" http://127.0.0.1:19090/proxies/GLOBAL >/dev/null 2>&1
+  if "$PY" "$SCRIPT_DIR/udp_probe.py" --socks 127.0.0.1:17880 --timeout 5 >/dev/null 2>&1; then
+    report 0 "A/$node → Native UDP echo"
+  else
+    report 1 "A/$node → Native UDP echo"
+  fi
+done
+
 kill "$A_VP_PID" "$A_MH_PID" 2>/dev/null; wait "$A_VP_PID" "$A_MH_PID" 2>/dev/null
 A_VP_PID=""; A_MH_PID=""
 sleep 1
@@ -111,6 +122,21 @@ for node in B-socks B-http B-ss B-ss22 B-vmess B-vless B-trojan B-anytls B-mieru
     "")    report 1 "B/$node → 未在输出中找到" ;;
   esac
 done
+
+# 方向 B 原生 UDP 互通回归（vpcore 客户端 → mihomo SS/SS2022 服务端）
+"$VPCORE_BIN" run -c "$OUT_DIR/vpcore_client.yaml" >"$OUT_DIR/dir_b_vpcore_client.log" 2>&1 & B_VP_CLI_PID=$!
+wait_tcp 18700 "vpcore_client_mixed" || true
+wait_tcp 19098 "vpcore_client_ctrl" || true
+for node in B-ss B-ss22; do
+  curl -s --noproxy "" -X PUT -H 'Content-Type: application/json' \
+    -d "{\"name\":\"$node\"}" http://127.0.0.1:19098/proxies/MATRIX >/dev/null 2>&1
+  if "$PY" "$SCRIPT_DIR/udp_probe.py" --socks 127.0.0.1:18700 --timeout 5 >/dev/null 2>&1; then
+    report 0 "B/$node → Native UDP echo"
+  else
+    report 1 "B/$node → Native UDP echo"
+  fi
+done
+kill "$B_VP_CLI_PID" 2>/dev/null; wait "$B_VP_CLI_PID" 2>/dev/null
 
 kill "$B_MH_PID" "$B_VP_PID" 2>/dev/null; wait "$B_MH_PID" "$B_VP_PID" 2>/dev/null
 B_MH_PID=""; B_VP_PID=""

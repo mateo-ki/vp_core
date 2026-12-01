@@ -6,7 +6,9 @@ pub mod server;
 pub mod wire;
 
 pub use fakeip::{FakeIpPersister, FakeIpPool};
-pub use server::{DnsServer, is_fake_ip_filtered, set_global_geosite_db};
+pub use server::{
+    DnsRuntimeHandle, DnsServer, DnsServerConfig, is_fake_ip_filtered, set_global_geosite_db,
+};
 
 static BIND_INTERFACE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ROUTING_MARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

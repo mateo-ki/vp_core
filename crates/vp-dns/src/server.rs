@@ -17,12 +17,65 @@ use crate::Resolver;
 use crate::fakeip::FakeIpPool;
 use crate::wire;
 
+/// DNS 服务端运行时可热替换快照（支持 PUT /configs 与 vp_reload 热更新 hosts/上游/过滤名单）
+#[derive(Clone)]
+pub struct DnsServerConfig {
+    pub resolver: Arc<Resolver>,
+    pub fake_ip: Option<Arc<FakeIpPool>>,
+    pub fake_ip_filter: Arc<Vec<String>>,
+    pub ipv6: bool,
+}
+
+/// 线程安全的 DNS 服务端运行时句柄（供独立 DNS 与 TUN DNS 共享热替换）
+pub struct DnsRuntimeHandle {
+    inner: std::sync::RwLock<DnsServerConfig>,
+}
+
+impl DnsRuntimeHandle {
+    pub fn new(
+        resolver: Arc<Resolver>,
+        fake_ip: Option<Arc<FakeIpPool>>,
+        fake_ip_filter: Vec<String>,
+        ipv6: bool,
+    ) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(DnsServerConfig {
+                resolver,
+                fake_ip,
+                fake_ip_filter: Arc::new(fake_ip_filter),
+                ipv6,
+            }),
+        }
+    }
+
+    pub fn snapshot(&self) -> DnsServerConfig {
+        self.inner.read().unwrap().clone()
+    }
+
+    pub fn resolver(&self) -> Arc<Resolver> {
+        self.inner.read().unwrap().resolver.clone()
+    }
+
+    pub fn swap(
+        &self,
+        resolver: Arc<Resolver>,
+        fake_ip: Option<Arc<FakeIpPool>>,
+        fake_ip_filter: Vec<String>,
+        ipv6: bool,
+    ) {
+        let mut guard = self.inner.write().unwrap();
+        *guard = DnsServerConfig {
+            resolver,
+            fake_ip,
+            fake_ip_filter: Arc::new(fake_ip_filter),
+            ipv6,
+        };
+    }
+}
+
 pub struct DnsServer {
     pub listen: SocketAddr,
-    resolver: Arc<Resolver>,
-    fake_ip: Option<Arc<FakeIpPool>>,
-    fake_ip_filter: Vec<String>,
-    ipv6: bool,
+    handle: Arc<DnsRuntimeHandle>,
 }
 
 const QTYPE_A: u16 = 1;
@@ -41,11 +94,18 @@ impl DnsServer {
     ) -> Self {
         DnsServer {
             listen,
-            resolver,
-            fake_ip,
-            fake_ip_filter,
-            ipv6,
+            handle: Arc::new(DnsRuntimeHandle::new(
+                resolver,
+                fake_ip,
+                fake_ip_filter,
+                ipv6,
+            )),
         }
+    }
+
+    /// 以可热替换句柄构建 DNS 服务器（独立 DNS 监听用）
+    pub fn new_live(listen: SocketAddr, handle: Arc<DnsRuntimeHandle>) -> Self {
+        DnsServer { listen, handle }
     }
 
     /// 启动 UDP 与 TCP（同端口）监听，返回实际绑定地址与接收循环任务句柄
@@ -53,7 +113,6 @@ impl DnsServer {
         let sock = Arc::new(UdpSocket::bind(self.listen).await?);
         let bound = sock.local_addr()?;
         let this = Arc::new(self);
-        let resolver = this.resolver.clone();
 
         // 尝试同端口绑定 TCP DNS 监听器（兼容 dig +tcp / RFC 7766 标准 DNS 查询）
         let tcp_listener = tokio::net::TcpListener::bind(bound).await.ok();
@@ -61,7 +120,6 @@ impl DnsServer {
         let handle = tokio::spawn(async move {
             let this_udp = this.clone();
             let sock_udp = sock.clone();
-            let resolver_udp = resolver.clone();
 
             let udp_task = tokio::spawn(async move {
                 // RFC 6891: EDNS0 允许最大 4096 字节的 UDP 报文，避免 1500 MTU 截断
@@ -72,9 +130,9 @@ impl DnsServer {
                             let pkt = buf[..n].to_vec();
                             let this = this_udp.clone();
                             let sock = sock_udp.clone();
-                            let resolver = resolver_udp.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = this.handle(&sock, &pkt, from, &resolver).await {
+                                let cfg = this.handle.snapshot();
+                                if let Err(e) = this.handle(&sock, &pkt, from, &cfg).await {
                                     warn!("dns 查询处理失败: {e}");
                                 }
                             });
@@ -89,13 +147,11 @@ impl DnsServer {
 
             if let Some(listener) = tcp_listener {
                 let this_tcp = this.clone();
-                let resolver_tcp = resolver.clone();
                 let tcp_task = tokio::spawn(async move {
                     loop {
                         match listener.accept().await {
                             Ok((mut stream, _)) => {
                                 let this = this_tcp.clone();
-                                let resolver = resolver_tcp.clone();
                                 tokio::spawn(async move {
                                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                     // RFC 7766: TCP 连接上允许连续或流水线发送多个 DNS 查询，维护 10s 空闲保持
@@ -118,8 +174,9 @@ impl DnsServer {
                                         if stream.read_exact(&mut pkt).await.is_err() {
                                             break;
                                         }
+                                        let cfg = this.handle.snapshot();
                                         if let Ok(Some(resp)) =
-                                            this.process_query(&pkt, &resolver).await
+                                            this.process_query_with_cfg(&pkt, &cfg).await
                                         {
                                             let resp_len = (resp.len() as u16).to_be_bytes();
                                             if stream.write_all(&resp_len).await.is_err() {
@@ -156,9 +213,9 @@ impl DnsServer {
         sock: &UdpSocket,
         pkt: &[u8],
         from: SocketAddr,
-        resolver: &Arc<Resolver>,
+        cfg: &DnsServerConfig,
     ) -> Result<()> {
-        if let Some(resp) = self.process_query(pkt, resolver).await? {
+        if let Some(resp) = self.process_query_with_cfg(pkt, cfg).await? {
             let _ = sock.send_to(&resp, from).await;
         }
         Ok(())
@@ -169,6 +226,17 @@ impl DnsServer {
         pkt: &[u8],
         resolver: &Arc<Resolver>,
     ) -> Result<Option<Vec<u8>>> {
+        let mut cfg = self.handle.snapshot();
+        cfg.resolver = resolver.clone();
+        self.process_query_with_cfg(pkt, &cfg).await
+    }
+
+    pub async fn process_query_with_cfg(
+        &self,
+        pkt: &[u8],
+        cfg: &DnsServerConfig,
+    ) -> Result<Option<Vec<u8>>> {
+        let resolver = &cfg.resolver;
         let Some((_id, name, qtype)) = wire::parse_query(pkt) else {
             return Ok(None);
         };
@@ -181,7 +249,7 @@ impl DnsServer {
                 }
             }
         }
-        if qtype == QTYPE_AAAA && self.ipv6 {
+        if qtype == QTYPE_AAAA && cfg.ipv6 {
             if let Some(ips) = resolver.lookup_hosts(&name, true) {
                 if let Some(std::net::IpAddr::V6(v6)) = ips.iter().find(|ip| ip.is_ipv6()) {
                     return Ok(Some(wire::build_aaaa_response(pkt, *v6)));
@@ -192,27 +260,27 @@ impl DnsServer {
         // PTR 反查
         if qtype == QTYPE_PTR {
             if let Some(ipv4) = parse_ptr(&name) {
-                if let Some(pool) = &self.fake_ip {
+                if let Some(pool) = &cfg.fake_ip {
                     if let Some(domain) = pool.reverse(std::net::IpAddr::V4(ipv4)) {
                         return Ok(Some(wire::build_ptr_response(pkt, &domain)));
                     }
                 }
             }
             // 交由上游
-            return self.forward_query(pkt, resolver).await.map(Some);
+            return self.forward_query(pkt, cfg).await.map(Some);
         }
 
-        let fake_mode = self.fake_ip.is_some() && !self.filtered(&name);
+        let fake_mode = cfg.fake_ip.is_some() && !is_fake_ip_filtered(&name, &cfg.fake_ip_filter);
 
         if qtype == QTYPE_A && fake_mode {
-            let pool = self.fake_ip.as_ref().unwrap();
+            let pool = cfg.fake_ip.as_ref().unwrap();
             if let Some(ip) = pool.allocate(&name) {
                 return Ok(Some(wire::build_a_response(pkt, ip)));
             }
-            return self.forward_query(pkt, resolver).await.map(Some);
+            return self.forward_query(pkt, cfg).await.map(Some);
         }
 
-        if qtype == QTYPE_AAAA && fake_mode && !self.ipv6 {
+        if qtype == QTYPE_AAAA && fake_mode && !cfg.ipv6 {
             return Ok(Some(wire::build_empty_response(pkt)));
         }
 
@@ -233,7 +301,7 @@ impl DnsServer {
                 }
             }
         }
-        if qtype == QTYPE_AAAA && self.ipv6 && needs_resolver {
+        if qtype == QTYPE_AAAA && cfg.ipv6 && needs_resolver {
             if let Ok(ips) = resolver.resolve_domain(&name, true).await {
                 if let Some(std::net::IpAddr::V6(v6)) = ips.iter().find(|ip| ip.is_ipv6()) {
                     return Ok(Some(wire::build_aaaa_response(pkt, *v6)));
@@ -242,14 +310,16 @@ impl DnsServer {
         }
 
         // 原样转发上游
-        self.forward_query(pkt, resolver).await.map(Some)
+        self.forward_query(pkt, cfg).await.map(Some)
     }
 
+    #[cfg(test)]
     fn filtered(&self, domain: &str) -> bool {
-        is_fake_ip_filtered(domain, &self.fake_ip_filter)
+        is_fake_ip_filtered(domain, &self.handle.snapshot().fake_ip_filter)
     }
 
-    async fn forward_query(&self, pkt: &[u8], resolver: &Arc<Resolver>) -> Result<Vec<u8>> {
+    async fn forward_query(&self, pkt: &[u8], cfg: &DnsServerConfig) -> Result<Vec<u8>> {
+        let resolver = &cfg.resolver;
         // 如果有 UDP 上游，使用防路由环路 UDP 套接字（绑定物理网卡出站）直接转送原始报文
         if let Some(upstream) = resolver.first_udp_server() {
             let fwd = crate::create_udp_socket("0.0.0.0:0".parse().unwrap())?;
@@ -277,7 +347,7 @@ impl DnsServer {
                         return Ok(wire::build_a_response(pkt, *v4));
                     }
                 }
-            } else if qtype == QTYPE_AAAA && self.ipv6 {
+            } else if qtype == QTYPE_AAAA && cfg.ipv6 {
                 if let Ok(ips) = resolver.resolve_domain(&name, true).await {
                     if let Some(std::net::IpAddr::V6(v6)) = ips.iter().find(|ip| ip.is_ipv6()) {
                         return Ok(wire::build_aaaa_response(pkt, *v6));

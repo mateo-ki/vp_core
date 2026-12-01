@@ -108,7 +108,7 @@ pub async fn sync_tun_state(
     router: &Arc<RouterHandle>,
     stats: &Arc<Stats>,
     conns: &Arc<ConnTable>,
-    dns: &Arc<Resolver>,
+    dns_handle: &Arc<vp_dns::DnsRuntimeHandle>,
     new_cfg: &vp_config::Config,
 ) -> Result<()> {
     let want_on = new_cfg.tun.as_ref().map(|t| t.enable).unwrap_or(false);
@@ -122,7 +122,7 @@ pub async fn sync_tun_state(
             stats: stats.clone(),
             conns: conns.clone(),
         };
-        let rt = start_tun_runtime(new_cfg, dns.clone(), ctx).await?;
+        let rt = start_tun_runtime(new_cfg, dns_handle.clone(), ctx).await?;
         info!("TUN 模式已热开启（无重启）");
         *tun_runtime.write().unwrap() = Some(rt);
     } else if let Some(rt) = tun_runtime.write().unwrap().take() {
@@ -162,9 +162,10 @@ fn parse_dns_listen(s: &str, default_bind: &str) -> Result<std::net::SocketAddr>
 /// （与既有启动语义一致：TUN 建不起来不该拦住整个内核）。
 async fn start_tun_runtime(
     cfg: &vp_config::Config,
-    dns: Arc<Resolver>,
+    dns_handle: Arc<vp_dns::DnsRuntimeHandle>,
     ctx: InboundCtx,
 ) -> Result<TunRuntime> {
+    let dns = dns_handle.resolver();
     let tun_cfg = cfg
         .tun
         .as_ref()
@@ -187,15 +188,9 @@ async fn start_tun_runtime(
                 p
             }
         };
-    let dns_handle = if cfg.dns.listen.is_none() {
+    let dns_server_handle = if cfg.dns.listen.is_none() {
         let dns_listen: std::net::SocketAddr = "0.0.0.0:53".parse().unwrap();
-        let dns_srv = vp_dns::DnsServer::new(
-            dns_listen,
-            dns.clone(),
-            Some(pool_arc.clone()),
-            cfg.dns.fake_ip_filter.clone(),
-            cfg.dns.is_ipv6(cfg.ipv6),
-        );
+        let dns_srv = vp_dns::DnsServer::new_live(dns_listen, dns_handle.clone());
         match dns_srv.spawn_handle().await {
             Ok((bound, handle)) => {
                 info!("dns 服务器（fake-ip 劫持）监听 {bound}");
@@ -278,7 +273,7 @@ async fn start_tun_runtime(
     }
     Ok(TunRuntime {
         data_plane,
-        dns_server: dns_handle,
+        dns_server: dns_server_handle,
         route_guard,
     })
 }
@@ -317,8 +312,12 @@ pub struct App {
     pub tun_status: Arc<RwLock<TunStatus>>,
     /// 独立 DNS 运行健康状态
     pub dns_status: Arc<RwLock<DnsStatus>>,
-    /// 全局 DNS 解析器：热开启 TUN 时复用它建 fake-ip 劫持服务器
+    /// 全局 DNS 解析器（启动时快照；热重载后请优先通过 `dns_handle.resolver()` 获取最新实例）
     pub dns: Arc<Resolver>,
+    /// 可热替换的 DNS 运行时句柄（standalone `dns.listen` 与 TUN DNS 均读取此句柄）
+    pub dns_handle: Arc<vp_dns::DnsRuntimeHandle>,
+    /// 最近一次热重载后需要重启才能生效的配置字段列表
+    pub restart_required_fields: Arc<RwLock<Vec<String>>>,
     /// 多用户管理器（控制面动态管理 + 认证配额限速）
     pub user_manager: Arc<vp_core::UserManager>,
     /// 内核级 UDP 端口重定向守卫（RAII 自动管理 iptables/ip6tables 规则）
@@ -439,37 +438,16 @@ impl App {
             (meta.text, meta.fmt, meta.base_dir)
         };
 
-        let new_app = Self::assemble(
-            new_text.clone(),
-            new_fmt,
-            new_dir.clone(),
-            false,
-            meta.path.clone(),
-            None,
-        )
-        .await?;
-
-        // TUN 开关差量同步（先于路由替换：失败则整体放弃重载，旧状态原样保留）
-        let new_cfg = parse_config_for_fmt(&new_text, new_fmt)?;
-        sync_tun_state(
-            &self.tun_runtime,
-            &self.router,
-            &self.stats,
-            &self.conns,
-            &self.dns,
-            &new_cfg,
-        )
-        .await?;
-
-        self.router.swap(new_app.router.current());
-
-        *self.config_meta.write().unwrap() = Some(ConfigMeta {
-            path: meta.path,
-            text: new_text,
-            fmt: new_fmt,
-            base_dir: new_dir,
-        });
-
+        let ctx = ReloadTarget {
+            config_meta: &self.config_meta,
+            tun_runtime: &self.tun_runtime,
+            router: &self.router,
+            stats: &self.stats,
+            conns: &self.conns,
+            dns_handle: &self.dns_handle,
+            restart_required_fields: &self.restart_required_fields,
+        };
+        commit_reload(&ctx, meta.path, &new_text, new_fmt, new_dir).await?;
         info!("配置已平滑热重载");
         Ok(())
     }
@@ -482,40 +460,163 @@ impl App {
             .clone()
             .ok_or(Error::Config("无可重载配置".into()))?;
 
-        let new_app = Self::assemble(
-            new_text.to_string(),
-            meta.fmt,
-            meta.base_dir.clone(),
-            false,
-            meta.path.clone(),
-            None,
-        )
-        .await?;
-
-        // TUN 开关差量同步（先于路由替换：失败则整体放弃重载，旧状态原样保留）
-        let new_cfg = parse_config_for_fmt(new_text, meta.fmt)?;
-        sync_tun_state(
-            &self.tun_runtime,
-            &self.router,
-            &self.stats,
-            &self.conns,
-            &self.dns,
-            &new_cfg,
-        )
-        .await?;
-
-        self.router.swap(new_app.router.current());
-
-        *self.config_meta.write().unwrap() = Some(ConfigMeta {
-            path: meta.path,
-            text: new_text.to_string(),
-            fmt: meta.fmt,
-            base_dir: meta.base_dir,
-        });
-
+        let ctx = ReloadTarget {
+            config_meta: &self.config_meta,
+            tun_runtime: &self.tun_runtime,
+            router: &self.router,
+            stats: &self.stats,
+            conns: &self.conns,
+            dns_handle: &self.dns_handle,
+            restart_required_fields: &self.restart_required_fields,
+        };
+        commit_reload(&ctx, meta.path, new_text, meta.fmt, meta.base_dir).await?;
         info!("配置已通过文本平滑热重载");
         Ok(())
     }
+}
+
+pub(crate) struct ReloadTarget<'a> {
+    pub config_meta: &'a Arc<RwLock<Option<ConfigMeta>>>,
+    pub tun_runtime: &'a Arc<RwLock<Option<TunRuntime>>>,
+    pub router: &'a Arc<RouterHandle>,
+    pub stats: &'a Arc<Stats>,
+    pub conns: &'a Arc<ConnTable>,
+    pub dns_handle: &'a Arc<vp_dns::DnsRuntimeHandle>,
+    pub restart_required_fields: &'a Arc<RwLock<Vec<String>>>,
+}
+
+/// 比对新旧配置中仅启动时绑定端口/监听套接字、不支持热更新的字段
+pub(crate) fn diff_restart_required_fields(
+    old_cfg: &vp_config::Config,
+    new_cfg: &vp_config::Config,
+) -> Vec<String> {
+    let mut fields = Vec::new();
+    if old_cfg.mixed_port != new_cfg.mixed_port {
+        fields.push("mixed-port".into());
+    }
+    if old_cfg.port != new_cfg.port {
+        fields.push("port".into());
+    }
+    if old_cfg.socks_port != new_cfg.socks_port {
+        fields.push("socks-port".into());
+    }
+    if old_cfg.redir_port != new_cfg.redir_port {
+        fields.push("redir-port".into());
+    }
+    if old_cfg.tproxy_port != new_cfg.tproxy_port {
+        fields.push("tproxy-port".into());
+    }
+    if old_cfg.bind_address != new_cfg.bind_address {
+        fields.push("bind-address".into());
+    }
+    if old_cfg.allow_lan != new_cfg.allow_lan {
+        fields.push("allow-lan".into());
+    }
+    if old_cfg.external_controller != new_cfg.external_controller {
+        fields.push("external-controller".into());
+    }
+    if old_cfg.secret != new_cfg.secret {
+        fields.push("secret".into());
+    }
+    if old_cfg.dns.listen != new_cfg.dns.listen {
+        fields.push("dns.listen".into());
+    }
+    if old_cfg.listeners.len() != new_cfg.listeners.len()
+        || old_cfg
+            .listeners
+            .iter()
+            .zip(new_cfg.listeners.iter())
+            .any(|(a, b)| {
+                a.name != b.name || a.kind != b.kind || a.listen != b.listen || a.port != b.port
+            })
+    {
+        fields.push("listeners".into());
+    }
+    if let (Some(ot), Some(nt)) = (&old_cfg.tun, &new_cfg.tun) {
+        if ot.enable && nt.enable {
+            let tun_changed = ot.address != nt.address
+                || ot.netmask != nt.netmask
+                || ot.mtu != nt.mtu
+                || ot.fake_ip_range != nt.fake_ip_range
+                || ot.auto_route != nt.auto_route
+                || ot.auto_route_mode != nt.auto_route_mode
+                || ot.route_address != nt.route_address
+                || ot.route_exclude_address != nt.route_exclude_address;
+            if tun_changed {
+                fields.push("tun".into());
+            }
+        }
+    }
+    fields
+}
+
+/// 统一热重载提交路径（CLI/API/FFI 共用）：
+/// 1. 重新装配出站、规则与 DNS Resolver（含 hosts / nameserver / fallback）；
+/// 2. 同步 TUN 开关差量（失败整体回滚）；
+/// 3. 原子替换 Router 与 DnsRuntimeHandle（standalone DNS 与 TUN DNS 即时生效）；
+/// 4. 检测并记录需要重启才能生效的端口/监听类配置变更。
+pub(crate) async fn commit_reload(
+    target: &ReloadTarget<'_>,
+    path: Option<PathBuf>,
+    new_text: &str,
+    new_fmt: Format,
+    new_dir: PathBuf,
+) -> Result<Vec<String>> {
+    let new_app = Box::pin(App::assemble_for_reload(new_text, new_fmt, &new_dir)).await?;
+    let new_cfg = parse_config_for_fmt(new_text, new_fmt)?;
+
+    sync_tun_state(
+        target.tun_runtime,
+        target.router,
+        target.stats,
+        target.conns,
+        target.dns_handle,
+        &new_cfg,
+    )
+    .await?;
+
+    let restart_fields = {
+        let old_meta = target.config_meta.read().unwrap().clone();
+        if let Some(old) = old_meta {
+            if let Ok(old_cfg) = parse_config_for_fmt(&old.text, old.fmt) {
+                diff_restart_required_fields(&old_cfg, &new_cfg)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    };
+
+    let new_dns_snap = new_app.dns_handle.snapshot();
+    if new_dns_snap.fake_ip.is_some() {
+        vp_dns::set_global_fake_ip_pool(new_dns_snap.fake_ip.clone());
+    }
+    target.dns_handle.swap(
+        new_dns_snap.resolver.clone(),
+        new_dns_snap.fake_ip.clone(),
+        (*new_dns_snap.fake_ip_filter).clone(),
+        new_dns_snap.ipv6,
+    );
+    vp_transport::set_global_node_resolver(new_dns_snap.resolver.clone(), new_dns_snap.ipv6);
+    vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
+    target.router.swap(new_app.router.current());
+
+    *target.restart_required_fields.write().unwrap() = restart_fields.clone();
+    if !restart_fields.is_empty() {
+        warn!(
+            "热重载已应用路由与 DNS/hosts，但以下端口/监听字段变更需重启内核生效: {:?}",
+            restart_fields
+        );
+    }
+
+    *target.config_meta.write().unwrap() = Some(ConfigMeta {
+        path,
+        text: new_text.to_string(),
+        fmt: new_fmt,
+        base_dir: new_dir,
+    });
+    Ok(restart_fields)
 }
 
 fn parse_config_for_fmt(text: &str, fmt: Format) -> Result<vp_config::Config> {
@@ -617,8 +718,10 @@ impl App {
         }
 
         let geosite = load_geosite(&base_dir, cfg.geosite_url.as_deref()).await;
-        if let Some(ref db) = geosite {
-            vp_dns::set_global_geosite_db(Some(Arc::new(db.clone())));
+        if start_listeners {
+            if let Some(ref db) = geosite {
+                vp_dns::set_global_geosite_db(Some(Arc::new(db.clone())));
+            }
         }
         let t_geosite = t_start.elapsed();
         let geoip = load_geoip(&base_dir, cfg.geoip_url.as_deref()).await;
@@ -640,7 +743,7 @@ impl App {
         } else {
             None
         };
-        if global_fake_pool.is_some() {
+        if start_listeners && global_fake_pool.is_some() {
             vp_dns::set_global_fake_ip_pool(global_fake_pool.clone());
         }
 
@@ -687,11 +790,19 @@ impl App {
             .with_fake_ip(global_fake_pool.clone()),
         );
         let t_dns = t_start.elapsed();
-        // 节点自身的域名拨号走全局解析器（多上游并集 + 缓存 + 竞速拨号，
-        // 对抗节点域名被污染/多 A 记录中混有失效地址导致的"时通时不通"）
-        vp_transport::set_global_node_resolver(dns.clone(), cfg.dns.is_ipv6(cfg.ipv6));
-        // ECH（ech-opts）的 HTTPS(type65) 记录查询也走全局解析器
-        vp_transport::tls::set_global_resolver(dns.clone());
+        let dns_handle = Arc::new(vp_dns::DnsRuntimeHandle::new(
+            dns.clone(),
+            global_fake_pool.clone(),
+            cfg.dns.fake_ip_filter.clone(),
+            cfg.dns.is_ipv6(cfg.ipv6),
+        ));
+        if start_listeners {
+            // 节点自身的域名拨号走全局解析器（多上游并集 + 缓存 + 竞速拨号，
+            // 对抗节点域名被污染/多 A 记录中混有失效地址导致的"时通时不通"）
+            vp_transport::set_global_node_resolver(dns.clone(), cfg.dns.is_ipv6(cfg.ipv6));
+            // ECH（ech-opts）的 HTTPS(type65) 记录查询也走全局解析器
+            vp_transport::tls::set_global_resolver(dns.clone());
+        }
         let deps = OutboundDeps {
             dns: dns.clone(),
             ipv6: cfg.ipv6,
@@ -1133,13 +1244,7 @@ impl App {
                 dns_st.listen = Some(listen_str.clone());
                 match parse_dns_listen(listen_str, &bind) {
                     Ok(listen_addr) => {
-                        let dns_srv = vp_dns::DnsServer::new(
-                            listen_addr,
-                            dns.clone(),
-                            global_fake_pool.clone(),
-                            cfg.dns.fake_ip_filter.clone(),
-                            cfg.dns.is_ipv6(cfg.ipv6),
-                        );
+                        let dns_srv = vp_dns::DnsServer::new_live(listen_addr, dns_handle.clone());
 
                         match dns_srv.spawn_handle().await {
                             Ok((bound, _handle)) => {
@@ -1189,7 +1294,7 @@ impl App {
                         stats: stats.clone(),
                         conns: conns.clone(),
                     };
-                    match start_tun_runtime(&cfg, dns.clone(), ctx).await {
+                    match start_tun_runtime(&cfg, dns_handle.clone(), ctx).await {
                         Ok(rt) => {
                             tun_st.running = true;
                             tun_st.device = Some("vpcore-tun".into());
@@ -1223,6 +1328,7 @@ impl App {
 
         // TUN 运行时：App 与外部控制器共享同一份（热重载差量同步用）
         let tun_runtime = Arc::new(RwLock::new(tun_runtime_opt));
+        let restart_required_fields = Arc::new(RwLock::new(Vec::new()));
 
         // 控制器
         let controller = cfg.external_controller.clone();
@@ -1238,6 +1344,8 @@ impl App {
                     tun_status: tun_status.clone(),
                     dns_status: dns_status.clone(),
                     dns: dns.clone(),
+                    dns_handle: dns_handle.clone(),
+                    restart_required_fields: restart_required_fields.clone(),
                     user_manager: user_manager.clone(),
                 };
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -1257,6 +1365,8 @@ impl App {
             tun_status,
             dns_status,
             dns,
+            dns_handle,
+            restart_required_fields,
             user_manager,
             port_redirect_guards: Arc::new(RwLock::new(port_redirect_guards)),
             fakeip_persister,

@@ -1,44 +1,30 @@
 use serde_json::json;
 
-use super::{ApiState, query_param, reply};
+use super::{ApiState, query_param, reply, reply_with_headers};
 
-/// 热重载：重建 Router 并替换（失败保留旧配置）；配置 tun 段有开关差量时
-/// 同步动态启停 TUN 入站（免重启热切换）。
+/// 热重载：重建出站/规则/DNS 并原子替换（失败保留旧配置）；
+/// 返回需要重启内核才能生效的端口/监听类变更字段列表（空表示全部已热生效）。
 pub(crate) async fn reload_into(
     st: &ApiState,
     path: Option<std::path::PathBuf>,
     text: &str,
     fmt: vp_config::Format,
     dir: std::path::PathBuf,
-) -> std::result::Result<(), String> {
-    // Box::pin 打断 spawn→serve→reload→assemble→spawn 的 opaque 类型环
-    let app = match Box::pin(crate::App::assemble_for_reload(text, fmt, &dir)).await {
-        Ok(a) => a,
-        Err(e) => return Err(e.to_string()),
+) -> std::result::Result<Vec<String>, String> {
+    let target = crate::ReloadTarget {
+        config_meta: &st.config_meta,
+        tun_runtime: &st.tun_runtime,
+        router: &st.router,
+        stats: &st.stats,
+        conns: &st.conns,
+        dns_handle: &st.dns_handle,
+        restart_required_fields: &st.restart_required_fields,
     };
-
-    // TUN 开关差量同步（先于路由替换：失败则整体放弃重载，旧状态原样保留）
-    let new_cfg: vp_config::Config = vp_config::parse(text, fmt).map_err(|e| format!("{e}"))?;
-    crate::sync_tun_state(
-        &st.tun_runtime,
-        &st.router,
-        &st.stats,
-        &st.conns,
-        &st.dns,
-        &new_cfg,
-    )
-    .await
-    .map_err(|e| format!("TUN 热切换失败: {e}"))?;
-
-    st.router.swap(app.router.current());
-    *st.config_meta.write().unwrap() = Some(crate::ConfigMeta {
-        path,
-        text: text.to_string(),
-        fmt,
-        base_dir: dir,
-    });
+    let restart_fields = crate::commit_reload(&target, path, text, fmt, dir)
+        .await
+        .map_err(|e| e.to_string())?;
     tracing::info!("API 热重载完成");
-    Ok(())
+    Ok(restart_fields)
 }
 
 pub(crate) async fn handle_configs_get(
@@ -48,6 +34,7 @@ pub(crate) async fn handle_configs_get(
 ) {
     let tun_st = st.tun_status.read().unwrap().clone();
     let dns_st = st.dns_status.read().unwrap().clone();
+    let restart_fields = st.restart_required_fields.read().unwrap().clone();
     reply(
         stream,
         200,
@@ -56,6 +43,8 @@ pub(crate) async fn handle_configs_get(
             "mode": format!("{:?}", router.mode()).to_lowercase(),
             "tun": tun_st,
             "dns": dns_st,
+            "restart_required": !restart_fields.is_empty(),
+            "restart_required_fields": restart_fields,
         }),
     )
     .await;
@@ -131,17 +120,17 @@ pub(crate) async fn handle_configs_put(
         }
     }
 
-    let reloaded = if let Some(p) = target_path {
+    let reload_res: std::result::Result<Vec<String>, String> = if let Some(p) = target_path {
         let base = std::path::PathBuf::from(&p);
         match tokio::fs::read_to_string(&base).await {
             Ok(t) => {
                 let fmt = vp_config::Format::from_path(&p);
                 let dir = base.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                reload_into(st, Some(base), &t, fmt, dir).await.is_ok()
+                reload_into(st, Some(base), &t, fmt, dir).await
             }
             Err(e) => {
                 tracing::warn!("读取路径 {p:?} 失败: {e}");
-                false
+                Err(format!("读取失败: {e}"))
             }
         }
     } else {
@@ -166,23 +155,38 @@ pub(crate) async fn handle_configs_put(
                 } else {
                     (meta.text, meta.fmt, meta.base_dir)
                 };
-                reload_into(st, meta.path, &new_text, new_fmt, new_dir)
-                    .await
-                    .is_ok()
+                reload_into(st, meta.path, &new_text, new_fmt, new_dir).await
             }
-            None => false,
+            None => Err("无可重载配置".into()),
         }
     };
-    if reloaded {
-        reply(stream, 204, "No Content", &json!({})).await;
-    } else {
-        reply(
-            stream,
-            500,
-            "Internal Server Error",
-            &json!({"message": "重载失败（保留旧配置）"}),
-        )
-        .await;
+    match reload_res {
+        Ok(restart_fields) if restart_fields.is_empty() => {
+            reply(stream, 204, "No Content", &json!({})).await;
+        }
+        Ok(restart_fields) => {
+            let joined = restart_fields.join(",");
+            reply_with_headers(
+                stream,
+                204,
+                "No Content",
+                &json!({}),
+                &[
+                    ("X-VP-Restart-Required", "true"),
+                    ("X-VP-Restart-Fields", &joined),
+                ],
+            )
+            .await;
+        }
+        Err(_) => {
+            reply(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({"message": "重载失败（保留旧配置）"}),
+            )
+            .await;
+        }
     }
 }
 
@@ -203,13 +207,13 @@ pub(crate) async fn handle_rules_get(
 }
 
 pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
-    st.dns.flush_cache();
+    st.dns_handle.resolver().flush_cache();
     reply(stream, 200, "OK", &json!({"message": "dns cache flushed"})).await;
 }
 
 pub(crate) async fn handle_fakeip_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
     vp_dns::flush_global_fake_ip_pool();
-    st.dns.flush_cache();
+    st.dns_handle.resolver().flush_cache();
     reply(stream, 204, "No Content", &json!({})).await;
 }
 

@@ -355,6 +355,114 @@ rules: ['MATCH,DIRECT']
     let _ = app;
 }
 
+#[tokio::test]
+async fn put_configs_hot_reloads_dns_hosts_and_reports_restart_fields() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn free_port() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+    async fn query_dns_a(dns_addr: std::net::SocketAddr, domain: &str) -> std::net::Ipv4Addr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let q = vp_dns::wire::build_query(0x1234, domain, vp_dns::wire::QType::A);
+        sock.send_to(&q, dns_addr).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv_from(&mut buf))
+                .await
+                .expect("DNS 查询超时")
+                .unwrap();
+        let msg = vp_dns::wire::parse_response(&buf[..n]).unwrap();
+        let ips = vp_dns::wire::extract_ips(&msg, vp_dns::wire::TYPE_A);
+        match ips[0].0 {
+            std::net::IpAddr::V4(v4) => v4,
+            _ => panic!("expected IPv4"),
+        }
+    }
+
+    let ctl_port = free_port().await;
+    let ctl_addr = format!("127.0.0.1:{ctl_port}");
+    let dir = std::env::temp_dir().join(format!("vpcore_reload_dns_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("config.yaml");
+
+    let cfg_v1 = format!(
+        r#"
+mixed-port: 0
+external-controller: {ctl_addr}
+bind-address: 127.0.0.1
+dns:
+  enable: true
+  listen: 127.0.0.1:0
+  enhanced-mode: redir-host
+  nameserver:
+    - 127.0.0.1:9
+hosts:
+  floway-audit.invalid: 203.0.113.10
+rules:
+  - MATCH,DIRECT
+"#
+    );
+    std::fs::write(&cfg_path, &cfg_v1).unwrap();
+    let app = App::start(&cfg_v1, vp_config::Format::Yaml, &dir, true)
+        .await
+        .unwrap();
+    let dns_port = app
+        .listen_ports
+        .iter()
+        .find(|(k, _)| k == "dns")
+        .map(|(_, p)| *p)
+        .expect("dns listen port");
+    let dns_addr: std::net::SocketAddr = format!("127.0.0.1:{dns_port}").parse().unwrap();
+
+    // 1. 初始 hosts 解析
+    assert_eq!(
+        query_dns_a(dns_addr, "floway-audit.invalid").await,
+        "203.0.113.10".parse::<std::net::Ipv4Addr>().unwrap()
+    );
+
+    // 2. 更新 hosts 后经 PUT /configs?path=... 热重载，无需重启即返回新 IP 且无需重启标记
+    let cfg_v2 = cfg_v1.replace("203.0.113.10", "203.0.113.20");
+    std::fs::write(&cfg_path, &cfg_v2).unwrap();
+    let path_q = format!(
+        "/configs?path={}",
+        cfg_path.to_string_lossy().replace('\\', "/")
+    );
+    let resp = http_put_raw(&ctl_addr, &path_q, None, "").await;
+    assert_eq!(resp.0, 204);
+
+    assert_eq!(
+        query_dns_a(dns_addr, "floway-audit.invalid").await,
+        "203.0.113.20".parse::<std::net::Ipv4Addr>().unwrap()
+    );
+    let cfg_get = http_get(&ctl_addr, "/configs", None).await;
+    assert_eq!(cfg_get.0, 200);
+    assert!(cfg_get.1.contains("\"restart_required\":false"));
+
+    // 3. 变更不可热重载字段 dns.listen：PUT /configs 返回 204 并带 X-VP-Restart-Required 头，GET /configs 暴露字段
+    let cfg_v3 = cfg_v2.replace("listen: 127.0.0.1:0", "listen: 127.0.0.1:15354");
+    std::fs::write(&cfg_path, &cfg_v3).unwrap();
+    let mut s = tokio::net::TcpStream::connect(&ctl_addr).await.unwrap();
+    let req = format!(
+        "PUT {path_q} HTTP/1.1\r\nHost: {ctl_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert!(raw_str.starts_with("HTTP/1.1 204"));
+    assert!(raw_str.contains("X-VP-Restart-Required: true"));
+    assert!(raw_str.contains("X-VP-Restart-Fields: dns.listen"));
+
+    let cfg_get2 = http_get(&ctl_addr, "/configs", None).await;
+    assert_eq!(cfg_get2.0, 200);
+    assert!(cfg_get2.1.contains("\"restart_required\":true"));
+    assert!(cfg_get2.1.contains("dns.listen"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = app;
+}
+
 fn parse_http(buf: &[u8]) -> (u16, String) {
     let text = String::from_utf8_lossy(buf);
     let status: u16 = text

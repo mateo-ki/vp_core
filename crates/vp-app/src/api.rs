@@ -36,8 +36,12 @@ pub struct ApiState {
     pub tun_status: Arc<RwLock<crate::TunStatus>>,
     /// 独立 DNS 服务端实时运行状态
     pub dns_status: Arc<RwLock<crate::DnsStatus>>,
-    /// 全局 DNS 解析器：热开启 TUN 时复用它建 fake-ip 劫持服务器
+    /// 全局 DNS 解析器（启动时快照）
     pub dns: Arc<vp_dns::Resolver>,
+    /// 可热替换的 DNS 运行时句柄（standalone DNS 与 TUN DNS 共享）
+    pub dns_handle: Arc<vp_dns::DnsRuntimeHandle>,
+    /// 最近一次热重载后需要重启才能生效的字段列表
+    pub restart_required_fields: Arc<RwLock<Vec<String>>>,
     /// 多用户管理器（控制面动态管理 + 认证配额限速）
     pub user_manager: Arc<vp_core::UserManager>,
 }
@@ -370,11 +374,24 @@ pub(crate) async fn reply(
     reason: &str,
     body: &serde_json::Value,
 ) {
+    reply_with_headers(stream, status, reason, body, &[]).await;
+}
+
+pub(crate) async fn reply_with_headers(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    body: &serde_json::Value,
+    extra_headers: &[(&str, &str)],
+) {
     let payload = serde_json::to_vec(body).unwrap_or_default();
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nContent-Length: {}\r\n\r\n",
-        payload.len()
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n"
     );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&payload).await;
     let _ = stream.shutdown().await;

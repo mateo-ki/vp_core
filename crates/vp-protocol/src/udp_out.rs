@@ -22,6 +22,8 @@ pub struct Socks5PacketConn {
     relay: Arc<UdpSocket>,
     /// 会话目标：域名目标时下发域名，不能把 Fake-IP 发给代理服务端
     target: DstAddr,
+    /// 会话级复用接收缓冲（#08）
+    recv_buf: vp_common::UdpRecvBuf,
 }
 
 pub async fn socks5_udp_connect(
@@ -106,6 +108,7 @@ pub async fn socks5_udp_connect(
         _ctrl: ctrl,
         relay: Arc::new(relay),
         target,
+        recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
     })
 }
 
@@ -137,9 +140,9 @@ impl PacketConn for Socks5PacketConn {
     }
 
     async fn recv(&mut self) -> Result<UdpPacket> {
-        let mut buf = vec![0u8; 65535];
         loop {
-            let n = self.relay.recv(&mut buf).await?;
+            let n = self.relay.recv(self.recv_buf.buf_mut()).await?;
+            let buf = &self.recv_buf.buf()[..n];
             tracing::debug!("socks5 udp 出站收到 {n}B");
             if n < 4 || buf[2] != 0 {
                 continue;
@@ -340,6 +343,8 @@ pub struct SsUdpConn {
     recv_state: Mutex<()>,
     /// 会话目标：域名目标时下发域名，避免把 Fake-IP 发往远端
     target: DstAddr,
+    /// 会话级复用接收缓冲（#08）
+    recv_buf: vp_common::UdpRecvBuf,
 }
 
 impl SsUdpConn {
@@ -368,6 +373,7 @@ impl SsUdpConn {
             packet_id: Arc::new(AtomicU64::new(0)),
             recv_state: Mutex::new(()),
             target,
+            recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
         })
     }
 }
@@ -402,12 +408,14 @@ impl PacketConn for SsUdpConn {
 
     async fn recv(&mut self) -> Result<UdpPacket> {
         let _guard = self.recv_state.lock().await;
-        let mut buf = vec![0u8; 65535];
         loop {
-            let (n, _) = self.sock.recv_from(&mut buf).await?;
-            let Ok((src, payload)) =
-                ss_decode_server_udp_dgram(&self.cipher, &self.key, self.session_id, &buf[..n])
-            else {
+            let (n, _) = self.sock.recv_from(self.recv_buf.buf_mut()).await?;
+            let Ok((src, payload)) = ss_decode_server_udp_dgram(
+                &self.cipher,
+                &self.key,
+                self.session_id,
+                &self.recv_buf.buf()[..n],
+            ) else {
                 continue;
             };
             return Ok(UdpPacket {

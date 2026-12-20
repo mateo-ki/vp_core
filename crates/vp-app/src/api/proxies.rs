@@ -148,7 +148,13 @@ pub(crate) async fn handle_group_delay(
     if let Some(g) = router.get_group(name) {
         let members = g.member_names().to_vec();
         let mut set = tokio::task::JoinSet::new();
+        let mut results = serde_json::Map::new();
         for member_arc in members {
+            if set.len() >= vp_router::group::PROBE_WORKERS {
+                if let Some(Ok((name, delay))) = set.join_next().await {
+                    results.insert(name, json!(delay));
+                }
+            }
             let g_clone = g.clone();
             let member = member_arc.to_string();
             let url_clone = url_opt.clone();
@@ -161,7 +167,6 @@ pub(crate) async fn handle_group_delay(
                 (member, delay)
             });
         }
-        let mut results = serde_json::Map::new();
         while let Some(res) = set.join_next().await {
             if let Ok((m, delay)) = res {
                 results.insert(m, json!(delay));
@@ -243,26 +248,50 @@ pub(crate) async fn handle_batch_delay(
         .unwrap_or(5000);
     let timeout = std::time::Duration::from_millis(timeout_ms);
 
+    // 批量测速的并发是有限度的：一次全节点测速不再对每个节点各开一条探活
+    // （几百节点会瞬间打满 socket 与 CPU），改为固定工作池；单节点超时预算不变。
+    const BATCH_WORKERS: usize = vp_router::group::PROBE_WORKERS;
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(names.into_iter()));
+    let worker_count = BATCH_WORKERS.min(
+        queue
+            .lock()
+            .map(|q| q.len())
+            .unwrap_or(0),
+    );
     let mut set = tokio::task::JoinSet::new();
-    for name in names {
+    for _ in 0..worker_count {
+        let queue = queue.clone();
         let r_clone = std::sync::Arc::clone(router);
         let u_clone = url.clone();
         set.spawn(async move {
-            let res = r_clone
-                .url_test_node_with_timeout(&name, &u_clone, timeout)
-                .await;
-            (name, res)
+            let mut out = Vec::new();
+            loop {
+                let next = {
+                    let mut q = queue.lock().unwrap();
+                    q.next()
+                };
+                let Some(name) = next else { break };
+                let res = r_clone
+                    .url_test_node_with_timeout(&name, &u_clone, timeout)
+                    .await;
+                out.push((name, res));
+            }
+            out
         });
     }
-    let mut results = serde_json::Map::new();
+    let mut collected: Vec<(String, std::result::Result<u32, vp_common::Error>)> = Vec::new();
     while let Some(res) = set.join_next().await {
-        if let Ok((name, res)) = res {
-            let entry = match res {
-                Ok(ms) => json!({ "delay": ms }),
-                Err(e) => json!({ "delay": 0, "error": e.to_string() }),
-            };
-            results.insert(name, entry);
+        if let Ok(items) = res {
+            collected.extend(items);
         }
+    }
+    let mut results = serde_json::Map::new();
+    for (name, res) in collected {
+        let entry = match res {
+            Ok(ms) => json!({ "delay": ms }),
+            Err(e) => json!({ "delay": 0, "error": e.to_string() }),
+        };
+        results.insert(name, entry);
     }
     reply(stream, 200, "OK", &json!({ "results": results })).await;
 }

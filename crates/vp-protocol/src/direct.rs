@@ -135,6 +135,7 @@ impl Outbound for DirectOutbound {
         Ok(Box::new(DirectPacket {
             sock: std::sync::Arc::new(sock),
             target,
+            recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
         }))
     }
 }
@@ -142,6 +143,8 @@ impl Outbound for DirectOutbound {
 pub struct DirectPacket {
     sock: std::sync::Arc<tokio::net::UdpSocket>,
     target: std::net::SocketAddr,
+    /// 会话级复用接收缓冲（#08）：每次 recv 不再新分配 64KB
+    recv_buf: vp_common::UdpRecvBuf,
 }
 
 /// DIRECT UDP 直发句柄：NAT 命中会话时上行数据报绕过 mpsc 队列零调度发包，压低 Jitter
@@ -165,13 +168,12 @@ impl PacketConn for DirectPacket {
     }
 
     async fn recv(&mut self) -> Result<UdpPacket> {
-        let mut buf = vec![0u8; 65535];
-        let n = self.sock.recv(&mut buf).await?;
-        buf.truncate(n);
+        let n = self.sock.recv(self.recv_buf.buf_mut()).await?;
+        // 只按实际长度拷贝一份到 Bytes，缓冲本身留在会话里继续用
         Ok(UdpPacket {
             src: self.target,
             dst: self.target,
-            data: buf.into(),
+            data: bytes::Bytes::copy_from_slice(&self.recv_buf.buf()[..n]),
         })
     }
 

@@ -215,6 +215,7 @@ pub(crate) async fn handle_rules_get(
 }
 
 pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
+    vp_tun::clear_dns_fail_cache();
     st.dns_handle.resolver().flush_cache();
     // DNS 结论变了，靠嗅探缓存兜底的旧域名也不能再用
     vp_core::sniff::sniff_cache_clear();
@@ -223,6 +224,7 @@ pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &Ap
 
 pub(crate) async fn handle_fakeip_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
     vp_dns::flush_global_fake_ip_pool();
+    vp_tun::clear_dns_fail_cache();
     st.dns_handle.resolver().flush_cache();
     vp_core::sniff::sniff_cache_clear();
     reply(stream, 204, "No Content", &json!({})).await;

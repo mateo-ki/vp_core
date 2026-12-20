@@ -813,6 +813,7 @@ impl Outbound for SnellOutbound {
             stream: tokio::sync::Mutex::new(stream),
             local_addr,
             target: dst.clone(),
+            pending: Vec::new(),
         }))
     }
 
@@ -829,6 +830,8 @@ struct SnellPacketConn {
     stream: tokio::sync::Mutex<Box<dyn ProxyStream>>,
     local_addr: SocketAddr,
     target: DstAddr,
+    /// 未读完的帧缓冲：recv 被取消重轮询时不丢半帧（#07 公平调度前提）
+    pending: Vec<u8>,
 }
 
 #[async_trait]
@@ -847,47 +850,61 @@ impl PacketConn for SnellPacketConn {
     }
 
     async fn recv(&mut self) -> Result<UdpPacket> {
-        let mut lock = self.stream.lock().await;
-        let mut hdr = [0u8; 1];
-        lock.read_exact(&mut hdr).await?;
-        let atyp = hdr[0];
-        let addr_bytes_len = match atyp {
-            0x01 => 4,
-            0x03 => {
-                let mut dlen = [0u8; 1];
-                lock.read_exact(&mut dlen).await?;
-                dlen[0] as usize
+        // 帧解析可中断：半帧留在 self.pending，下次 poll 继续（read 可取消不丢字节）
+        loop {
+            if let Some((src_dst, data, used)) = parse_snell_udp_reply(&self.pending)? {
+                self.pending.drain(..used);
+                let src_ip = match src_dst.host {
+                    vp_common::addr::Host::Ip(ip) => ip,
+                    _ => "127.0.0.1".parse().unwrap(),
+                };
+                return Ok(UdpPacket {
+                    src: SocketAddr::new(src_ip, src_dst.port),
+                    dst: self.local_addr,
+                    data: Bytes::from(data),
+                });
             }
-            0x04 => 16,
-            _ => return Err(Error::Proto("Snell UDP 非法地址类型")),
-        };
-        let mut full_addr = vec![atyp];
-        if atyp == 0x03 {
-            full_addr.push(addr_bytes_len as u8);
+            let mut lock = self.stream.lock().await;
+            let mut tmp = [0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut **lock, &mut tmp).await?;
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Snell UDP 流已结束",
+                )));
+            }
+            drop(lock);
+            self.pending.extend_from_slice(&tmp[..n]);
         }
-        let mut addr_rest = vec![0u8; addr_bytes_len + 2]; // IP/Domain + 2B Port
-        lock.read_exact(&mut addr_rest).await?;
-        full_addr.extend_from_slice(&addr_rest);
-        let (src_dst, _) = decode_socks_addr(&full_addr)?;
-
-        let mut len_b = [0u8; 2];
-        lock.read_exact(&mut len_b).await?;
-        let datalen = u16::from_be_bytes(len_b) as usize;
-        let mut data_buf = vec![0u8; datalen];
-        lock.read_exact(&mut data_buf).await?;
-
-        let src_ip = match src_dst.host {
-            vp_common::addr::Host::Ip(ip) => ip,
-            _ => "127.0.0.1".parse().unwrap(),
-        };
-        let src_sock = SocketAddr::new(src_ip, src_dst.port);
-
-        Ok(UdpPacket {
-            src: src_sock,
-            dst: self.local_addr,
-            data: Bytes::from(data_buf),
-        })
     }
+}
+
+/// 解析一帧 Snell UDP 回包：`ADDR + LEN(2) + 载荷`；数据不足返回 Ok(None)
+fn parse_snell_udp_reply(buf: &[u8]) -> Result<Option<(DstAddr, Vec<u8>, usize)>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let addr_len = match buf[0] {
+        0x01 => 1 + 4 + 2,
+        0x04 => 1 + 16 + 2,
+        0x03 => {
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            2 + buf[1] as usize + 2
+        }
+        _ => return Err(Error::Proto("Snell UDP 非法地址类型")),
+    };
+    if buf.len() < addr_len + 2 {
+        return Ok(None);
+    }
+    let (src_dst, _) = decode_socks_addr(&buf[..addr_len])?;
+    let len = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]) as usize;
+    let total = addr_len + 2 + len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((src_dst, buf[addr_len + 2..total].to_vec(), total)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,5 +1318,34 @@ mod tests {
         };
         tokio::join!(write_fut, read_fut);
         assert_eq!(recv_big, vec![0xa5u8; 64 * 1024]);
+    }
+
+    /// #07 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
+    #[test]
+    fn snell_udp_reply_parser_handles_partial_frames() {
+        // DOMAIN 形式：atyp=0x03, len, host, port, len(2), payload
+        let mut frame = vec![0x03, 7];
+        frame.extend_from_slice(b"abc.com");
+        frame.extend_from_slice(&53u16.to_be_bytes());
+        frame.extend_from_slice(&5u16.to_be_bytes());
+        frame.extend_from_slice(b"hello");
+        // 逐字节喂：只要还不完整就返回 None，不报错也不丢数据
+        for cut in 0..frame.len() {
+            assert!(
+                parse_snell_udp_reply(&frame[..cut]).unwrap().is_none(),
+                "前 {cut} 字节不应解析出完整帧"
+            );
+        }
+        let (dst, data, used) = parse_snell_udp_reply(&frame).unwrap().unwrap();
+        assert_eq!(dst.host.to_string(), "abc.com");
+        assert_eq!(dst.port, 53);
+        assert_eq!(data, b"hello");
+        assert_eq!(used, frame.len());
+        // 尾随下一帧时只消费第一帧
+        let mut two = frame.clone();
+        two.extend_from_slice(&frame);
+        let (_, data2, used2) = parse_snell_udp_reply(&two).unwrap().unwrap();
+        assert_eq!(data2, b"hello");
+        assert_eq!(used2, frame.len());
     }
 }

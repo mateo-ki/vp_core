@@ -705,6 +705,13 @@ rules:
         "定时更新后 youtube.com 应命中 RULE-SET"
     );
 
+    // Removing a source must stop its old fetch loop as well as changing the router.
+    app.reload_with_text("mode: rule\nrules: [ 'MATCH,DIRECT' ]\n").await.unwrap();
+    let count = call_count.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), count);
+    assert_eq!(app.router.current().pick(&sess2).await.outbound.name(), "DIRECT");
+
     let _ = tokio::fs::remove_file(&cache_file).await;
 }
 

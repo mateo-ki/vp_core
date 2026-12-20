@@ -1,12 +1,14 @@
 //! VP_Core 公共基础库。
 
 pub mod addr;
+pub mod budget;
 pub mod bufpool;
 pub mod error;
 pub mod stats;
 
 pub use addr::{DstAddr, Host};
-pub use bufpool::get_buf;
+pub use budget::{BudgetPermit, Kind as ResourceKind};
+pub use bufpool::{get_buf, get_udp_buf, udp_pool_stats, UdpRecvBuf};
 pub use error::{Error, Result};
 pub use stats::{ConnBudget, ConnPermit, ResourceLimits, Stats, StatsSnapshot};
 

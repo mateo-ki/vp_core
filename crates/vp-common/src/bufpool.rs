@@ -85,7 +85,7 @@ impl Drop for PooledBuf {
         ACTIVE.fetch_sub(1, Ordering::Relaxed);
         if let Some(buf) = self.buf.take() {
             let mut p = pool().lock().unwrap();
-            if p.len() < POOL_CAP {
+            if crate::budget::total() == 0 && p.len() < POOL_CAP {
                 p.push(buf);
             }
         }
@@ -121,6 +121,7 @@ mod tests {
 
     #[test]
     fn metrics_track_active_and_hits() {
+        let _guard = crate::budget::test_guard();
         let before = stats();
         let b = get_buf();
         let mid = stats();
@@ -136,6 +137,7 @@ mod tests {
 
     #[test]
     fn rent_return() {
+        let _guard = crate::budget::test_guard();
         let mut b = get_buf();
         assert_eq!(b.spare_mut().len(), BUF_SIZE);
         b.set_len(8);
@@ -143,5 +145,137 @@ mod tests {
         drop(b);
         let b2 = get_buf(); // 应从池中复用
         drop(b2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP 数据报接收缓冲池（#08）
+// ---------------------------------------------------------------------------
+
+/// 一个 UDP 数据报最大长度
+pub const UDP_BUF_SIZE: usize = 65535;
+/// 池内常驻块上限：128 * 64KB ≈ 8MB（够高并发小包会话复用）
+const UDP_POOL_CAP: usize = 128;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UdpBufPoolStats {
+    /// 当前租出块数
+    pub active: usize,
+    /// 池内闲置块数
+    pub idle: usize,
+    pub hits: u64,
+    pub misses: u64,
+    /// 历史峰值租出块数
+    pub peak: usize,
+}
+
+type UdpBlock = (Box<[u8; UDP_BUF_SIZE]>, crate::budget::BudgetPermit);
+static UDP_POOL: OnceLock<Mutex<Vec<UdpBlock>>> = OnceLock::new();
+static UDP_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static UDP_HITS: AtomicU64 = AtomicU64::new(0);
+static UDP_MISSES: AtomicU64 = AtomicU64::new(0);
+static UDP_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn udp_pool() -> &'static Mutex<Vec<UdpBlock>> {
+    UDP_POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn trim_udp_pool() {
+    pool().lock().unwrap().clear();
+    udp_pool().lock().unwrap().clear();
+}
+
+pub fn get_udp_buf() -> Option<UdpRecvBuf> {
+    let pooled = udp_pool().lock().unwrap().pop();
+    let hit = pooled.is_some();
+    let (buf, permit) = match pooled {
+        Some(block) => block,
+        None => {
+            let permit = crate::budget::try_acquire(crate::budget::Kind::Udp, UDP_BUF_SIZE)?;
+            (Box::new([0u8; UDP_BUF_SIZE]), permit)
+        }
+    };
+    if hit {
+        UDP_HITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        UDP_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    let active = UDP_ACTIVE.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut peak = UDP_PEAK.load(Ordering::Relaxed);
+    while active > peak {
+        match UDP_PEAK.compare_exchange_weak(peak, active, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(cur) => peak = cur,
+        }
+    }
+    Some(UdpRecvBuf { buf: Some(buf), permit: Some(permit) })
+}
+
+pub fn udp_pool_stats() -> UdpBufPoolStats {
+    UdpBufPoolStats {
+        active: UDP_ACTIVE.load(Ordering::Relaxed),
+        idle: udp_pool().lock().unwrap().len(),
+        hits: UDP_HITS.load(Ordering::Relaxed),
+        misses: UDP_MISSES.load(Ordering::Relaxed),
+        peak: UDP_PEAK.load(Ordering::Relaxed),
+    }
+}
+
+/// 池化数据报接收缓冲
+pub struct UdpRecvBuf {
+    buf: Option<Box<[u8; UDP_BUF_SIZE]>>,
+    permit: Option<crate::budget::BudgetPermit>,
+}
+
+impl UdpRecvBuf {
+    /// 可写视图（整块 64KB）
+    pub fn buf_mut(&mut self) -> &mut [u8] {
+        self.buf.as_mut().expect("buffer already released").as_mut_slice()
+    }
+
+    /// 只读视图（整块 64KB，读收到的字节时自行切片）
+    pub fn buf(&self) -> &[u8] {
+        self.buf.as_ref().expect("buffer already released").as_slice()
+    }
+}
+
+impl Drop for UdpRecvBuf {
+    fn drop(&mut self) {
+        UDP_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        if let Some(buf) = self.buf.take() {
+            let mut p = udp_pool().lock().unwrap();
+            let b = crate::budget::snapshot();
+            if b.total_bytes > 0 && b.used_bytes >= b.total_bytes / 4 * 3 {
+                p.clear();
+            } else if p.len() < UDP_POOL_CAP {
+                p.push((buf, self.permit.take().unwrap()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod udp_pool_tests {
+    use super::*;
+
+    #[test]
+    fn udp_buf_is_reused_without_losing_capacity() {
+        let _guard = crate::budget::test_guard();
+        crate::budget::reset_for_test();
+        let before = udp_pool_stats();
+        {
+            let mut b = get_udp_buf().unwrap();
+            assert_eq!(b.buf_mut().len(), UDP_BUF_SIZE);
+            b.buf_mut()[0] = 7;
+            assert_eq!(b.buf()[0], 7);
+        }
+        let mid = udp_pool_stats();
+        assert_eq!(mid.active, before.active, "归还后活跃数回落");
+        assert!(mid.idle <= UDP_POOL_CAP);
+        assert_eq!(crate::budget::snapshot().used_bytes, UDP_BUF_SIZE);
+        let again = get_udp_buf().unwrap();
+        let after = udp_pool_stats();
+        assert!(after.hits >= mid.hits, "归还的块应能复用");
+        drop(again);
     }
 }

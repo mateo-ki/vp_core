@@ -463,6 +463,7 @@ impl Outbound for JuicityOutbound {
             send: Mutex::new(send),
             first_sent: AtomicBool::new(false),
             recv,
+            pending: Vec::new(),
         }))
     }
 
@@ -477,6 +478,8 @@ struct JuicityPacketConn {
     send: Mutex<quinn::SendStream>,
     first_sent: AtomicBool,
     recv: quinn::RecvStream,
+    /// 未读完的帧缓冲区：recv 被取消重轮询时不丢半帧（#07 公平调度前提）
+    pending: Vec<u8>,
 }
 
 impl JuicityPacketConn {
@@ -517,64 +520,84 @@ impl PacketConn for JuicityPacketConn {
 
     async fn recv(&mut self) -> Result<UdpPacket> {
         let io = |e: String| Error::Io(std::io::Error::other(e));
-        // 服务端回包：`ADDR PORT + LEN(2) 载荷`（无 network 字节）
-        let mut atyp = [0u8; 1];
-        self.recv
-            .read_exact(&mut atyp)
-            .await
-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
-        let rest = match atyp[0] {
-            0x01 => 6,
-            0x03 => {
-                let mut n = [0u8; 1];
-                self.recv
-                    .read_exact(&mut n)
-                    .await
-                    .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
-                n[0] as usize + 2
+        // 先把已缓冲的整帧解析出来；半帧继续读（read 可取消，不丢字节）
+        loop {
+            if let Some((src_addr, data, used)) = parse_juicity_udp_reply(&self.pending)? {
+                let src = match src_addr.host {
+                    Host::Ip(ip) => SocketAddr::new(ip, src_addr.port),
+                    // 域名源地址少见（DNS 应答均为 IP）；回退到关联目标
+                    Host::Domain(_) => match self.target.host {
+                        Host::Ip(ip) => SocketAddr::new(ip, self.target.port),
+                        Host::Domain(_) => {
+                            return Err(Error::Proto("juicity: 回包源地址为域名且目标不可解析"));
+                        }
+                    },
+                };
+                self.pending.drain(..used);
+                return Ok(UdpPacket {
+                    src,
+                    dst: src,
+                    data: Bytes::from(data),
+                });
             }
-            0x04 => 18,
-            other => {
-                return Err(Error::ProtoMsg(format!(
-                    "juicity: 回包地址类型 {other:#x} 非法"
+            let mut tmp = [0u8; 4096];
+            let n = self
+                .recv
+                .read(&mut tmp)
+                .await
+                .map_err(|e| io(format!("juicity udp 读取: {e}")))?
+                .unwrap_or(0);
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "juicity udp 流已结束",
                 )));
             }
-        };
-        let mut rest_buf = vec![0u8; rest];
-        self.recv
-            .read_exact(&mut rest_buf)
-            .await
-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
-        let mut full = vec![atyp[0]];
-        full.extend_from_slice(&rest_buf);
-        let (src_addr, _) = decode_host_addr(&full)?;
-        let mut len_buf = [0u8; 2];
-        self.recv
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-        let mut data = vec![0u8; len];
-        self.recv
-            .read_exact(&mut data)
-            .await
-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
-        let src = match src_addr.host {
-            Host::Ip(ip) => SocketAddr::new(ip, src_addr.port),
-            // 域名源地址少见（DNS 应答均为 IP）；回退到关联目标
-            Host::Domain(_) => match self.target.host {
-                Host::Ip(ip) => SocketAddr::new(ip, self.target.port),
-                Host::Domain(_) => {
-                    return Err(Error::Proto("juicity: 回包源地址为域名且目标不可解析"));
-                }
-            },
-        };
-        Ok(UdpPacket {
-            src,
-            dst: src,
-            data: Bytes::from(data),
-        })
+            self.pending.extend_from_slice(&tmp[..n]);
+        }
     }
+}
+
+/// 解析一帧 juicity UDP 回包：`ADDR PORT + LEN(2) + 载荷`。
+/// 返回 `(源地址, 载荷, 本帧字节数)`；数据不足返回 Ok(None)。
+fn parse_juicity_udp_reply(buf: &[u8]) -> Result<Option<(DstAddr, Vec<u8>, usize)>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    // 1. 地址部分长度：atyp + 固定字节（域名长度可变）
+    let addr_len = match buf[0] {
+        0x01 => 1 + 4 + 2,
+        0x04 => 1 + 16 + 2,
+        0x03 => {
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            let dlen = buf[1] as usize;
+            if dlen == 0 {
+                return Err(Error::Proto("juicity: 回包域名为空"));
+            }
+            2 + dlen + 2
+        }
+        other => {
+            return Err(Error::ProtoMsg(format!(
+                "juicity: 回包地址类型 {other:#x} 非法"
+            )));
+        }
+    };
+    if buf.len() < addr_len + 2 {
+        return Ok(None);
+    }
+    let (src_addr, _) = decode_host_addr(&buf[..addr_len])?;
+    let len = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]) as usize;
+    let total = addr_len + 2 + len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((
+        src_addr,
+        buf[addr_len + 2..total].to_vec(),
+        total,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -958,5 +981,28 @@ mod tests {
 
     fn hex_encode(b: [u8; 32]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// #07 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
+    #[test]
+    fn juicity_udp_reply_parser_handles_partial_frames() {
+        // IPv4：atyp=0x01, 4B ip, 2B port, len(2), payload
+        let mut frame = vec![0x01, 8, 8, 8, 8];
+        frame.extend_from_slice(&53u16.to_be_bytes());
+        frame.extend_from_slice(&4u16.to_be_bytes());
+        frame.extend_from_slice(b"ping");
+        for cut in 0..frame.len() {
+            assert!(
+                parse_juicity_udp_reply(&frame[..cut]).unwrap().is_none(),
+                "前 {cut} 字节不应解析出完整帧"
+            );
+        }
+        let (src, data, used) = parse_juicity_udp_reply(&frame).unwrap().unwrap();
+        assert_eq!(src.host.to_string(), "8.8.8.8");
+        assert_eq!(src.port, 53);
+        assert_eq!(data, b"ping");
+        assert_eq!(used, frame.len());
+        // 非法 atyp 直接报错，不会无限等
+        assert!(parse_juicity_udp_reply(&[0x7f, 0, 0]).is_err());
     }
 }

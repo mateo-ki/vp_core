@@ -440,6 +440,23 @@ pub struct ResourceLimitsConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_connections_per_inbound: Option<u32>,
+    /// 连接总内存预算（字节）。覆盖 TCP 转发缓冲 / UDP 数据报缓冲 / DNS 任务。
+    /// 缺省 = 不限制（桌面与服务端行为不变）。
+    #[serde(
+        alias = "memory-bytes",
+        alias = "memory_bytes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_bytes: Option<usize>,
+    /// DNS 查询并发上限（缺省 64）
+    #[serde(
+        alias = "dns-concurrency",
+        alias = "dns_concurrency",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dns_concurrency: Option<u32>,
 }
 
 /// 性能与套接字参数调优配置

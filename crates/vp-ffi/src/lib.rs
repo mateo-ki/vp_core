@@ -81,8 +81,9 @@ pub unsafe extern "C" fn vp_notify_network_change() -> c_int {
 
     let closed = inst.app.conns.close_all();
     inst.app.dns_handle.resolver().flush_cache();
-    // 换了底层网络，旧网络下的嗅探结论同样失效
+    // 换了底层网络，旧网络下的嗅探结论与 DNS 短期失败缓存同样失效（#14）
     vp_core::sniff::sniff_cache_clear();
+    vp_app::clear_dns_failure_cache();
     tracing::info!("宿主通知网络变化：已清理 {closed} 条旧连接并刷新 DNS 缓存");
     VP_OK
 }

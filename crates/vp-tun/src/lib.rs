@@ -397,17 +397,18 @@ async fn run_with_device<D>(
 where
     D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let dns = DnsGate::new(DNS_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
     let mut stack_cfg = IpStackConfig::default();
     stack_cfg
         .mtu(cfg.mtu)
         .map_err(|e| Error::Config(format!("MTU 非法: {e}")))?;
     stack_cfg.packet_information(false);
-    // 用户态 TCP 栈缓冲调优：ipstack 默认 read_buffer/max_unacked 仅 16KB，
-    // 高 BDP 跨洋链路（1Gbps×200ms ≈ 25MB 窗口需求）下单流吞吐被死死压住；
-    // 256KB 读缓冲 + 1MB 未确认窗口可提升单流吞吐一个数量级（内存代价 ≈ 每活跃流 ~1.25MB）
+    // Charge the configured read and unacked windows for the lifetime of each flow.
+    let bounded = vp_common::budget::total() != 0;
     let mut tcp_cfg = ipstack::TcpConfig::default();
-    tcp_cfg.read_buffer_size = 256 * 1024;
-    tcp_cfg.max_unacked_bytes = 1024 * 1024;
+    tcp_cfg.read_buffer_size = if bounded { 64 * 1024 } else { 256 * 1024 };
+    tcp_cfg.max_unacked_bytes = if bounded { 192 * 1024 } else { 1024 * 1024 };
+    let window_bytes = tcp_cfg.read_buffer_size + tcp_cfg.max_unacked_bytes as usize;
     stack_cfg.with_tcp_config(tcp_cfg);
     let (tx, mut failure) = tokio::sync::oneshot::channel();
     let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
@@ -425,11 +426,15 @@ where
         let pool = pool.clone();
         let resolver = resolver.clone();
         let filter = filter.clone();
+        let dns = dns.clone();
         let dns_hijack = cfg.dns_hijack;
         let fake_ip_enabled = cfg.fake_ip_enabled;
         tokio::spawn(async move {
             match stream {
                 IpStackStream::Tcp(tcp) => {
+                    let Some(_window) = vp_common::budget::try_acquire(
+                        vp_common::ResourceKind::Tcp, window_bytes,
+                    ) else { return };
                     let dst_ip = tcp.peer_addr().ip();
                     let dst_port = tcp.peer_addr().port();
                     // Fake-IP 关闭时不反查：池可能还被独立 DNS 或旧映射占用，
@@ -448,7 +453,7 @@ where
                     let dst_ip = udp.peer_addr().ip();
                     let dst_port = udp.peer_addr().port();
                     if dns_hijack && dst_port == 53 {
-                        handle_dns(udp, pool, resolver, filter, ipv6, fake_ip_enabled).await;
+                        handle_dns(udp, dns, pool, resolver, filter, ipv6, fake_ip_enabled).await;
                         return;
                     }
                     let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
@@ -588,7 +593,9 @@ async fn dispatch_udp(
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
-    let mut up_buf = [0u8; 65535];
+    let mut upload = vp_common::get_udp_buf()
+        .ok_or_else(|| Error::Other("TUN UDP buffer budget exhausted".into()))?;
+    let up_buf = upload.buf_mut();
     let mut first_n: Option<usize> = None;
 
     // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI。
@@ -602,7 +609,7 @@ async fn dispatch_udp(
         };
         let mut domain = None;
         if let Ok(Ok(n)) =
-            tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(&mut up_buf)).await
+            tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(up_buf)).await
         {
             if n == 0 {
                 return Ok(());
@@ -692,45 +699,47 @@ async fn dispatch_udp(
                 .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             ctx.stats.add_up(n as u64);
         }
-        let idle_timeout = std::time::Duration::from_secs(60);
+        enum Event {
+            Up(std::io::Result<usize>),
+            Down(Result<UdpPacket>),
+        }
+        let mut prefer_up = first_n.is_none();
         loop {
-            tokio::select! {
-                up = udp.read(&mut up_buf) => {
-                    match up {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let pkt = UdpPacket {
-                                src: dst_addr,
-                                dst: dst_addr,
-                                data: up_buf[..n].to_vec().into(),
-                            };
-                            if conn.send(&pkt).await.is_err() {
-                                break;
-                            }
-                            rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                            ctx.stats.add_up(n as u64);
-                        }
-                    }
+            let idle = tokio::time::sleep(std::time::Duration::from_secs(60));
+            let event = if prefer_up {
+                tokio::select! {
+                    biased;
+                    _ = idle => break,
+                    up = udp.read(up_buf) => Event::Up(up),
+                    down = conn.recv() => Event::Down(down),
                 }
-                r = conn.recv() => {
-                    match r {
-                        Ok(pkt) => {
-                            use tokio::io::AsyncWriteExt;
-                            if udp.write_all(&pkt.data).await.is_err() {
-                                break;
-                            }
-                            rc.down
-                                .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                            ctx.stats.add_down(pkt.data.len() as u64);
-                        }
-                        Err(_) => break,
-                    }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = idle => break,
+                    down = conn.recv() => Event::Down(down),
+                    up = udp.read(up_buf) => Event::Up(up),
                 }
-                _ = tokio::time::sleep(idle_timeout) => {
-                    // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
-                    break;
+            };
+            match event {
+                Event::Up(Ok(0) | Err(_)) | Event::Down(Err(_)) => break,
+                Event::Up(Ok(n)) => {
+                    let pkt = UdpPacket { src: dst_addr, dst: dst_addr,
+                        data: bytes::Bytes::copy_from_slice(&up_buf[..n]) };
+                    if conn.send(&pkt).await.is_err() { break; }
+                    rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    ctx.stats.add_up(n as u64);
+                    prefer_up = false;
+                }
+                Event::Down(Ok(pkt)) => {
+                    use tokio::io::AsyncWriteExt;
+                    if udp.write_all(&pkt.data).await.is_err() { break; }
+                    rc.down.fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    ctx.stats.add_down(pkt.data.len() as u64);
+                    prefer_up = true;
                 }
             }
+            tokio::task::consume_budget().await;
         }
     };
     tokio::select! {
@@ -742,9 +751,13 @@ async fn dispatch_udp(
     Ok(())
 }
 
-/// DNS 劫持：就地并发应答（fake-ip / PTR / Type 65 极速空应答 / 防环路物理出站上游转发）
+mod dns_gate;
+use dns_gate::{DnsGate, DNS_LIMIT, servfail};
+pub use dns_gate::{clear_dns_fail_cache, dns_metrics, set_dns_concurrency, DnsMetrics};
+
 async fn handle_dns(
     udp: ipstack::IpStackUdpStream,
+    gate: Arc<DnsGate>,
     pool: Arc<FakeIpPool>,
     resolver: Arc<Resolver>,
     filter: Arc<Vec<String>>,
@@ -753,34 +766,29 @@ async fn handle_dns(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut reader, mut writer) = tokio::io::split(udp);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<dns_gate::Reply>(64);
     let writer_task = tokio::spawn(async move {
-        while let Some(resp) = rx.recv().await {
-            if writer.write_all(&resp).await.is_err() {
+        while let Some(reply) = rx.recv().await {
+            if let Ok(Err(_)) = tokio::time::timeout_at(reply.deadline, writer.write_all(&reply.bytes)).await {
                 break;
             }
         }
     });
-
     let mut buf = vec![0u8; 1500];
-    loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(n) if n > 0 => n,
-            _ => break,
-        };
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 || tx.is_closed() { break; }
+        if n < 12 || vp_dns::wire::parse_query(&buf[..n]).is_none() { continue; }
+        // Bound queued and executing work before copying packets or spawning.
+        let Some(ticket) = gate.admit() else { continue };
         let query = buf[..n].to_vec();
-        let pool = pool.clone();
-        let resolver = resolver.clone();
-        let filter = filter.clone();
-        let tx = tx.clone();
+        let (pool, resolver, filter) = (pool.clone(), resolver.clone(), filter.clone());
+        let (gate, tx) = (gate.clone(), tx.clone());
         tokio::spawn(async move {
-            let resp =
-                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled).await;
-            let _ = tx.send(resp).await;
+            let bytes = gate.answer(&query, ticket.deadline,
+                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled)).await;
+            let _ = tx.try_send(dns_gate::Reply { deadline: ticket.deadline, bytes, _ticket: ticket });
         });
     }
-
     drop(tx);
     let _ = writer_task.await;
 }
@@ -836,17 +844,18 @@ pub async fn build_dns_reply(
                     tokio::time::timeout(std::time::Duration::from_millis(1500), fwd.recv(&mut buf))
                         .await
                 {
-                    let mut out = buf[..n].to_vec();
-                    if query.len() >= 2 && out.len() >= 2 {
-                        out[0] = query[0];
-                        out[1] = query[1];
+                    let out = buf[..n].to_vec();
+                    if n < 12 || out[2] & 0x80 == 0
+                        || vp_dns::wire::parse_query(&out) != vp_dns::wire::parse_query(query)
+                    {
+                        return servfail(query);
                     }
                     return out;
                 }
             }
         }
     }
-    vp_dns::wire::build_empty_response(query)
+    servfail(query)
 }
 
 fn parse_ptr_name(name: &str) -> Option<std::net::Ipv4Addr> {
@@ -1001,6 +1010,7 @@ mod tests {
         h.lock().unwrap().mark_stopped();
         assert!(!h.lock().unwrap().running);
     }
+
 }
 
 #[tokio::test]

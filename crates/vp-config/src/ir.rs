@@ -144,6 +144,8 @@ impl Config {
             resource_limits: ResourceLimitsSpec {
                 max_connections: self.resource_limits.max_connections,
                 max_connections_per_inbound: self.resource_limits.max_connections_per_inbound,
+                memory_bytes: self.resource_limits.memory_bytes,
+                dns_concurrency: self.resource_limits.dns_concurrency,
             },
         };
 
@@ -399,6 +401,8 @@ impl From<VpIr> for Config {
         let resource_limits = ResourceLimitsConfig {
             max_connections: ir.services.resource_limits.max_connections,
             max_connections_per_inbound: ir.services.resource_limits.max_connections_per_inbound,
+            memory_bytes: ir.services.resource_limits.memory_bytes,
+            dns_concurrency: ir.services.resource_limits.dns_concurrency,
         };
 
         let knock = ir.security.knock.map(|k| KnockConfig {

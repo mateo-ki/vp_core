@@ -775,6 +775,27 @@ pub struct DnsConfig {
     pub nameserver_policy: HashMap<String, serde_yaml::Value>,
     #[serde(alias = "fallback-filter", alias = "fallback_filter", default)]
     pub fallback_filter: Option<FallbackFilterConfig>,
+    /// DNS 缓存开关（Clash `dns.disable-cache` / `dns.cache-enabled` 两种写法都认）。
+    ///
+    /// 以前内核恒开缓存，UI 上的"DNS 缓存"开关只能置灰。现在关闭后解析器既不读
+    /// 也不写缓存，每次查询都打到上游。
+    #[serde(
+        alias = "cache-enabled",
+        alias = "cache_enabled",
+        default = "default_true"
+    )]
+    pub cache_enabled: bool,
+    /// Clash `dns.independent-cache`：true（默认）表示每个 nameserver-policy
+    /// 子解析器各持一张缓存表，false 表示与主解析器共用同一张表。
+    #[serde(
+        alias = "independent-cache",
+        alias = "independent_cache",
+        default = "default_true"
+    )]
+    pub independent_cache: bool,
+    /// Clash 的老写法 `disable-cache: true`，与 `cache-enabled: false` 等价。
+    #[serde(alias = "disable_cache", default)]
+    pub disable_cache: bool,
 }
 
 impl DnsConfig {
@@ -788,6 +809,16 @@ impl DnsConfig {
     ///
     /// 不能拿 `tun.enable` 当前置条件 —— Android 的 TUN 恒为启用，用户关闭
     /// Fake-IP 后内核仍会建池并返回虚拟 IP。
+    /// 缓存是否开启。`cache-enabled: false` 与 Clash 的
+    /// `disable-cache: true` 语义等价，任一为关就关。
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled && !self.disable_cache
+    }
+
+    pub fn independent_cache(&self) -> bool {
+        self.independent_cache
+    }
+
     pub fn fake_ip_enabled(&self) -> bool {
         match self.enhanced_mode.as_deref() {
             Some(mode) => mode.eq_ignore_ascii_case("fake-ip"),

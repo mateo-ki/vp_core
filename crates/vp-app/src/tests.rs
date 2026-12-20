@@ -1984,7 +1984,7 @@ rules:
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
-/// #08：数据面重建按指数退避，不能在几百毫秒内把重试额度打完。
+/// 数据面重建按指数退避，不能在几百毫秒内把重试额度打完。
 #[test]
 fn tun_restart_backoff_grows_and_caps() {
     assert_eq!(tun_restart_backoff(1), 200);
@@ -1996,7 +1996,7 @@ fn tun_restart_backoff_grows_and_caps() {
     assert_eq!(tun_restart_backoff(20), 12_800);
 }
 
-/// #08：停用后共享槽里的内层数据面被中止，监督任务也不再重建。
+/// 停用后共享槽里的内层数据面被中止，监督任务也不再重建。
 #[tokio::test]
 async fn tun_data_plane_stop_aborts_inner_handle() {
     let slot = TunDataPlane::default();

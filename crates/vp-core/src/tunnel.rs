@@ -103,7 +103,7 @@ async fn drain_side(
 struct CountWrite<'a, S: ?Sized> {
     inner: &'a mut S,
     counter: &'a AtomicU64,
-    global: Option<&'a AtomicU64>,
+    global: Option<(&'a Stats, bool)>,
 }
 
 impl<S: AsyncRead + ?Sized + Unpin> AsyncRead for CountWrite<'_, S> {
@@ -126,8 +126,8 @@ impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountWrite<'_, S> {
         let result = Pin::new(&mut *this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = result {
             this.counter.fetch_add(n as u64, Ordering::Relaxed);
-            if let Some(global) = this.global {
-                global.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some((stats, download)) = this.global {
+                if download { stats.add_down(n as u64); } else { stats.add_up(n as u64); }
             }
         }
         result
@@ -315,12 +315,12 @@ pub async fn relay(
         let client = CountWrite {
             inner: &mut left,
             counter: &down,
-            global: hook.stats.as_ref().map(|s| &s.download),
+            global: hook.stats.as_deref().map(|s| (s, true)),
         };
         let remote = CountWrite {
             inner: &mut right,
             counter: &up,
-            global: hook.stats.as_ref().map(|s| &s.upload),
+            global: hook.stats.as_deref().map(|s| (s, false)),
         };
         let (cr, cw) = tokio::io::split(client);
         let (rr, rw) = tokio::io::split(remote);
@@ -612,6 +612,7 @@ mod tests {
             let mut buf = [0; 64];
             server.read_exact(&mut buf).await.unwrap();
             assert_eq!(stats.snapshot().upload, 64);
+            assert!(stats.idle_seconds().is_some());
             assert_eq!(stats.snapshot().download, 0);
             server.read_exact(&mut buf[..63]).await.unwrap();
             server.write_all(&[2; 17]).await.unwrap();
@@ -806,7 +807,7 @@ mod tests {
         assert!(table.is_empty());
     }
 
-    /// 回归（#01）：`close_all()` 之后转发任务必须真正退出，不能出现
+    /// 回归：`close_all()` 之后转发任务必须真正退出，不能出现
     /// "连接表已清空但仍在继续传输"的幽灵连接。
     ///
     /// 覆盖两条快速路径：无 QoS 的 `copy_bidirectional_with_sizes` 与

@@ -62,7 +62,7 @@ pub(crate) async fn handle_metrics(stream: &mut tokio::net::TcpStream, st: &ApiS
         pool.pool_misses
     ));
 
-    // 连接资源预算（#09）：TCP/UDP/DNS 共享的内存额度与超限拒绝计数
+    // 连接资源预算：TCP/UDP/DNS 共享的内存额度与超限拒绝计数
     let budget = vp_common::budget::snapshot();
     out.push_str("# HELP vpcore_budget_used_bytes Connection memory budget in use\n");
     out.push_str("# TYPE vpcore_budget_used_bytes gauge\n");
@@ -82,7 +82,7 @@ pub(crate) async fn handle_metrics(stream: &mut tokio::net::TcpStream, st: &ApiS
     out.push_str("# TYPE vpcore_budget_rejected_total counter\n");
     out.push_str(&format!("vpcore_budget_rejected_total {}\n\n", budget.rejected));
 
-    // UDP 数据报接收缓冲池（#08）
+    // UDP 数据报接收缓冲池
     let udp_pool = vp_common::udp_pool_stats();
     out.push_str("# HELP vpcore_udp_bufpool_active_buffers UDP datagram buffers currently in use\n");
     out.push_str("# TYPE vpcore_udp_bufpool_active_buffers gauge\n");
@@ -96,7 +96,7 @@ pub(crate) async fn handle_metrics(stream: &mut tokio::net::TcpStream, st: &ApiS
     out.push_str("# TYPE vpcore_udp_bufpool_misses_total counter\n");
     out.push_str(&format!("vpcore_udp_bufpool_misses_total {}\n\n", udp_pool.misses));
 
-    // DNS 查询并发与合并（#14）
+    // DNS 查询并发与合并
     let dns = vp_tun::dns_metrics();
     out.push_str(&format!("vpcore_dns_rejected_total {}\n", dns.rejected));
     out.push_str("# HELP vpcore_dns_queries_total DNS queries handled by the TUN hijack\n");

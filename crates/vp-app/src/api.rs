@@ -44,6 +44,8 @@ pub struct ApiState {
     pub restart_required_fields: Arc<RwLock<Vec<String>>>,
     /// 多用户管理器（控制面动态管理 + 认证配额限速）
     pub user_manager: Arc<vp_core::UserManager>,
+    /// 后台刷新任务登记处：PUT /configs 热重载时旧的一代必须停掉
+    pub background_tasks: crate::BackgroundTasks,
 }
 
 /// 监听已建立的 controller：启动 accept 循环（同步返回，切断类型环）

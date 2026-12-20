@@ -351,6 +351,24 @@ impl Router {
         m.insert(key, (outbound, rule, Instant::now()));
     }
 
+    /// 当前生效出口：按当前模式取 GLOBAL/PROXY 组的实际选中成员。
+    ///
+    /// 健康检查要知道"现在到底走哪个节点"，只看 `/proxies` 还得宿主自己去
+    /// 猜哪个组算主组。
+    pub fn effective_outbound_name(&self) -> Option<String> {
+        let mut name = match self.mode {
+            Mode::Direct => return Some(OUTBOUND_DIRECT.to_string()),
+            Mode::Global => self.global_outbound.name().to_string(),
+            Mode::Rule => self.fallback_proxy_outbound()?.name().to_string(),
+        };
+        // A selector can point at another selector or an automatic group.
+        for _ in 0..=self.groups.len() {
+            let Some(group) = self.groups.get(&name) else { return Some(name) };
+            name = group.selected_name().to_string();
+        }
+        None
+    }
+
     /// 寻找默认的兜底代理策略出站（优先 PROXY 组，否则首个代理组，否则首个非内置出站）
     pub fn fallback_proxy_outbound(&self) -> Option<Arc<dyn Outbound>> {
         if let Some(ob) = self.outbounds.get(GROUP_PROXY) {

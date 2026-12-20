@@ -164,10 +164,21 @@ impl DnsGate {
         });
     }
 
+    #[cfg(test)]
     pub async fn answer(
         self: &Arc<Self>,
         query: &[u8],
         deadline: Instant,
+        resolve: impl std::future::Future<Output = Vec<u8>>,
+    ) -> Vec<u8> {
+        self.answer_with_cache(query, deadline, true, resolve).await
+    }
+
+    pub async fn answer_with_cache(
+        self: &Arc<Self>,
+        query: &[u8],
+        deadline: Instant,
+        cache: bool,
         resolve: impl std::future::Future<Output = Vec<u8>>,
     ) -> Vec<u8> {
         let started = Instant::now();
@@ -175,7 +186,7 @@ impl DnsGate {
         let lookup = async {
             let role = {
                 let mut s = self.state.lock().unwrap();
-                if let Some((until, bytes, _)) = s.failures.get(&key)
+                if cache && let Some((until, bytes, _)) = s.failures.get(&key)
                     && *until > Instant::now()
                 {
                     HITS.fetch_add(1, Relaxed);
@@ -199,7 +210,7 @@ impl DnsGate {
                     ACTIVE.fetch_add(1, Relaxed);
                     let _running = Running;
                     let bytes = Arc::<[u8]>::from(resolve.await);
-                    self.remember(key.clone(), bytes.clone());
+                    if cache { self.remember(key.clone(), bytes.clone()); }
                     leader.tx.send_replace(Some(bytes.clone()));
                     Some(bytes)
                 }
@@ -310,6 +321,13 @@ mod tests {
             g.answer(&other, Instant::now() + TIMEOUT, async { panic!() })
                 .await,
             servfail(&other)
+        );
+        // Disabling cache bypasses even a SERVFAIL stored by the old config.
+        assert_eq!(
+            g.answer_with_cache(&other, Instant::now() + TIMEOUT, false, async {
+                build_empty_response(&other)
+            }).await,
+            build_empty_response(&other)
         );
         other[2] ^= 1;
         assert_eq!(

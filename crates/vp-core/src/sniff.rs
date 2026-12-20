@@ -544,7 +544,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// 回归（#05）：共享 IP 下不能复用别的连接嗅到的域名，TCP / UDP 各存一份。
+    /// 回归：共享 IP 下不能复用别的连接嗅到的域名，TCP / UDP 各存一份。
     #[tokio::test]
     async fn sniff_cache_is_per_proto_and_never_skips_sniffing() {
         let ip: IpAddr = "203.0.113.7".parse().unwrap();

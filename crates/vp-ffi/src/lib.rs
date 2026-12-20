@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, reload, util::SubscriberInitExt};
 use vp_app::App;
 use vp_config::Format;
 
@@ -31,7 +30,6 @@ struct CoreInstance {
 
 static GLOBAL_CORE: Mutex<Option<CoreInstance>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-static LOGGER_FILTER: Mutex<Option<reload::Handle<EnvFilter, Registry>>> = Mutex::new(None);
 
 fn set_last_error(err: impl Into<String>) {
     let mut guard = LAST_ERROR.lock().unwrap();
@@ -100,23 +98,13 @@ pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
         }
     };
 
-    let filter = EnvFilter::new(level_str);
-    let mut current = LOGGER_FILTER.lock().unwrap();
-    if let Some(handle) = current.as_ref() {
-        return if handle.reload(filter).is_ok() { VP_OK } else { VP_ERR_RUNTIME };
+    // 统一走 vp-app 的 logger：宿主初始化与配置热重载共用同一份 reload handle，
+    // 否则两处各自持有一个过滤器会互相覆盖。
+    if vp_app::logger::set_log_level(&level_str) {
+        VP_OK
+    } else {
+        VP_ERR_RUNTIME
     }
-
-    let (layer, handle) = reload::Layer::new(filter);
-    if tracing_subscriber::registry()
-        .with(layer)
-        .with(tracing_subscriber::fmt::layer())
-        .try_init()
-        .is_ok()
-    {
-        *current = Some(handle);
-    }
-
-    VP_OK
 }
 
 /// 校验配置文本语法与语义完整性

@@ -19,6 +19,7 @@ pub(crate) async fn reload_into(
         conns: &st.conns,
         dns_handle: &st.dns_handle,
         restart_required_fields: &st.restart_required_fields,
+        background_tasks: &st.background_tasks,
     };
     let restart_fields = crate::commit_reload(&target, path, text, fmt, dir)
         .await
@@ -43,6 +44,13 @@ pub(crate) async fn handle_configs_get(
     }
     let dns_st = st.dns_status.read().unwrap().clone();
     let restart_fields = st.restart_required_fields.read().unwrap().clone();
+    // 轻量健康检查字段：宿主按需读取即可判断"内核活着但数据面已经不动了"，
+    // 不需要持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
+    let last_forward_ms = st.stats.last_forward_ms.load(std::sync::atomic::Ordering::Relaxed);
+    let idle_seconds = st.stats.idle_seconds();
+    let active_connections = st.stats.snapshot().connections;
+    let exit_outbound = router.effective_outbound_name();
+    let tun_dns = tun_st.running && tun_st.dns_hijack;
     reply(
         stream,
         200,
@@ -51,8 +59,13 @@ pub(crate) async fn handle_configs_get(
             "mode": format!("{:?}", router.mode()).to_lowercase(),
             "tun": tun_st,
             "dns": dns_st,
+            "tun_dns": tun_dns,
             "restart_required": !restart_fields.is_empty(),
             "restart_required_fields": restart_fields,
+            "last_forward_ms": last_forward_ms,
+            "idle_seconds": idle_seconds,
+            "active_connections": active_connections,
+            "exit_outbound": exit_outbound,
         }),
     )
     .await;

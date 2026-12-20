@@ -143,7 +143,7 @@ impl Outbound for DirectOutbound {
 pub struct DirectPacket {
     sock: std::sync::Arc<tokio::net::UdpSocket>,
     target: std::net::SocketAddr,
-    /// 会话级复用接收缓冲（#08）：每次 recv 不再新分配 64KB
+    /// 会话级复用接收缓冲：每次 recv 不再新分配 64KB
     recv_buf: vp_common::UdpRecvBuf,
 }
 

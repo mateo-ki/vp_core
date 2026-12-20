@@ -111,6 +111,9 @@ pub struct TunInbound {
     resolver: Option<Arc<Resolver>>,
     fake_ip_filter: Vec<String>,
     ipv6: bool,
+    /// 热重载后 DNS 上游/hosts/过滤名单/ipv6 都要跟着换。存活期间一直读这份
+    /// 实时句柄，而不是启动时那份快照 —— 否则 DNS 设置热重载后 TUN 仍用旧值。
+    dns_handle: Option<Arc<vp_dns::DnsRuntimeHandle>>,
     health: SharedTunHealth,
 }
 
@@ -123,6 +126,7 @@ impl TunInbound {
             resolver: None,
             fake_ip_filter: Vec::new(),
             ipv6: false,
+            dns_handle: None,
             health: new_tun_health(),
         }
     }
@@ -156,8 +160,15 @@ impl TunInbound {
             resolver: None,
             fake_ip_filter: Vec::new(),
             ipv6: false,
+            dns_handle: None,
             health: new_tun_health(),
         }
+    }
+
+    /// 绑定可热替换的 DNS 运行时句柄：DNS 热重载后数据面立即读到新配置。
+    pub fn with_dns_handle(mut self, handle: Arc<vp_dns::DnsRuntimeHandle>) -> Self {
+        self.dns_handle = Some(handle);
+        self
     }
 }
 
@@ -197,6 +208,7 @@ impl TunInbound {
         };
         let filter = Arc::new(self.fake_ip_filter.clone());
         let ipv6 = self.ipv6;
+        let dns_handle = self.dns_handle.clone();
         info!(
             "TUN 已启动: {} mtu={} fakeip={}",
             cfg.address, cfg.mtu, cfg.fake_ip_range
@@ -206,7 +218,10 @@ impl TunInbound {
         Ok(tokio::spawn(async move {
             // 数据面异常退出必须留下可观测的痕迹：只打一条 warn 再无人知晓，
             // 表现为"VPN 显示已连接但全部流量不通"。
-            let outcome = run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dev).await;
+            let outcome = run_with_device(
+                cfg, tag, ctx, pool, resolver, filter, ipv6, dns_handle, dev,
+            )
+            .await;
             match outcome {
                 Ok(()) => health.lock().unwrap().mark_stopped(),
                 Err(e) => {
@@ -384,6 +399,52 @@ impl<D: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WatchedTun<D> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// TUN DNS 应答用的实时配置来源：有热替换句柄时每次查询都读最新快照，
+/// 没有时退回启动时的固定快照（单测与旧路径）。
+#[derive(Clone)]
+enum LiveDns {
+    Handle(Arc<vp_dns::DnsRuntimeHandle>),
+    Fixed {
+        resolver: Arc<Resolver>,
+        filter: Arc<Vec<String>>,
+        ipv6: bool,
+    },
+}
+
+impl LiveDns {
+    fn pool_for_flow(&self, fallback: &Arc<FakeIpPool>, enabled: bool) -> (Arc<FakeIpPool>, bool) {
+        match self {
+            Self::Handle(handle) => match handle.snapshot().fake_ip {
+                Some(pool) => (pool, true),
+                None => (fallback.clone(), false),
+            },
+            Self::Fixed { .. } => (fallback.clone(), enabled),
+        }
+    }
+
+    /// (resolver, fake-ip 过滤名单, ipv6, Fake-IP 是否开启)
+    ///
+    /// 句柄快照里 `fake_ip` 为 None 就是用户关掉 Fake-IP：热重载 swap 之后
+    /// 数据面立刻按"不要虚拟 IP"处理，不必重建 TUN。
+    fn snapshot(&self, startup_fake_ip: bool) -> (Arc<Resolver>, Arc<Vec<String>>, bool, bool) {
+        match self {
+            LiveDns::Handle(handle) => {
+                let cfg = handle.snapshot();
+                (
+                    cfg.resolver,
+                    cfg.fake_ip_filter,
+                    cfg.ipv6,
+                    cfg.fake_ip.is_some(),
+                )
+            }
+            LiveDns::Fixed { resolver, filter, ipv6 } => {
+                (resolver.clone(), filter.clone(), *ipv6, startup_fake_ip)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_with_device<D>(
     cfg: TunConfig,
     tag: Arc<str>,
@@ -392,6 +453,7 @@ async fn run_with_device<D>(
     resolver: Arc<Resolver>,
     filter: Arc<Vec<String>>,
     ipv6: bool,
+    dns_handle: Option<Arc<vp_dns::DnsRuntimeHandle>>,
     dev: D,
 ) -> Result<()>
 where
@@ -412,6 +474,10 @@ where
     stack_cfg.with_tcp_config(tcp_cfg);
     let (tx, mut failure) = tokio::sync::oneshot::channel();
     let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
+    let live_dns = match dns_handle {
+        Some(handle) => LiveDns::Handle(handle),
+        None => LiveDns::Fixed { resolver, filter, ipv6 },
+    };
 
     loop {
         let stream = tokio::select! {
@@ -424,11 +490,10 @@ where
         let ctx = ctx.clone();
         let tag = tag.clone();
         let pool = pool.clone();
-        let resolver = resolver.clone();
-        let filter = filter.clone();
         let dns = dns.clone();
+        let live_dns = live_dns.clone();
         let dns_hijack = cfg.dns_hijack;
-        let fake_ip_enabled = cfg.fake_ip_enabled;
+        let (pool, fake_ip_enabled) = live_dns.pool_for_flow(&pool, cfg.fake_ip_enabled);
         tokio::spawn(async move {
             match stream {
                 IpStackStream::Tcp(tcp) => {
@@ -453,7 +518,7 @@ where
                     let dst_ip = udp.peer_addr().ip();
                     let dst_port = udp.peer_addr().port();
                     if dns_hijack && dst_port == 53 {
-                        handle_dns(udp, dns, pool, resolver, filter, ipv6, fake_ip_enabled).await;
+                        handle_dns(udp, dns, pool, live_dns, fake_ip_enabled).await;
                         return;
                     }
                     let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
@@ -759,9 +824,7 @@ async fn handle_dns(
     udp: ipstack::IpStackUdpStream,
     gate: Arc<DnsGate>,
     pool: Arc<FakeIpPool>,
-    resolver: Arc<Resolver>,
-    filter: Arc<Vec<String>>,
-    ipv6: bool,
+    live_dns: LiveDns,
     fake_ip_enabled: bool,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -781,11 +844,23 @@ async fn handle_dns(
         // Bound queued and executing work before copying packets or spawning.
         let Some(ticket) = gate.admit() else { continue };
         let query = buf[..n].to_vec();
-        let (pool, resolver, filter) = (pool.clone(), resolver.clone(), filter.clone());
+        let pool = pool.clone();
         let (gate, tx) = (gate.clone(), tx.clone());
+        // 每条查询读一次实时快照：热重载后的上游/hosts/过滤名单/ipv6/Fake-IP 开关立刻生效。
+        let (resolver, filter, ipv6, live_fake_ip, pool) = match &live_dns {
+            LiveDns::Handle(handle) => {
+                let snap = handle.snapshot();
+                (snap.resolver, snap.fake_ip_filter, snap.ipv6, snap.fake_ip.is_some(),
+                 snap.fake_ip.unwrap_or_else(|| pool.clone()))
+            }
+            LiveDns::Fixed { .. } => {
+                let (resolver, filter, ipv6, enabled) = live_dns.snapshot(fake_ip_enabled);
+                (resolver, filter, ipv6, enabled, pool.clone())
+            }
+        };
         tokio::spawn(async move {
-            let bytes = gate.answer(&query, ticket.deadline,
-                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled)).await;
+            let bytes = gate.answer_with_cache(&query, ticket.deadline, resolver.cache_enabled(),
+                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, live_fake_ip)).await;
             let _ = tx.try_send(dns_gate::Reply { deadline: ticket.deadline, bytes, _ticket: ticket });
         });
     }
@@ -812,6 +887,11 @@ pub async fn build_dns_reply(
     const SVCB: u16 = 64;
     const HTTPS: u16 = 65;
 
+    if matches!(qtype, A | AAAA) {
+        if let Some(ips) = resolver.lookup_hosts(&name, true) {
+            return address_reply(query, &ips, qtype == AAAA);
+        }
+    }
     let fake_mode = fake_ip_enabled && !vp_dns::is_fake_ip_filtered(&name, filter);
 
     if qtype == PTR {
@@ -835,7 +915,19 @@ pub async fn build_dns_reply(
         return vp_dns::wire::build_empty_response(query);
     }
 
-    // 过滤名单域名或其它记录类型：通过物理网卡防环路 UDP 套接字转发上游
+    if matches!(qtype, A | AAAA) {
+        return match resolver.resolve_tun(&name, qtype == AAAA).await {
+            Ok(ips) => address_reply(query, &ips, qtype == AAAA),
+            Err(Error::DnsCode(code)) => {
+                let mut reply = vp_dns::wire::build_empty_response(query);
+                reply[3] |= code & 15;
+                reply
+            }
+            Err(_) => servfail(query),
+        };
+    }
+
+    // Preserve the raw wire response for non-address record types.
     if let Some(up) = resolver.first_udp_server() {
         if let Ok(fwd) = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap()) {
             if fwd.connect(up).await.is_ok() && fwd.send(query).await.is_ok() {
@@ -856,6 +948,24 @@ pub async fn build_dns_reply(
         }
     }
     servfail(query)
+}
+
+fn address_reply(query: &[u8], ips: &[IpAddr], v6: bool) -> Vec<u8> {
+    let mut response = vp_dns::wire::build_empty_response(query);
+    let header = response.len();
+    let mut count = 0u16;
+    for ip in ips {
+        let answer = match ip {
+            IpAddr::V4(ip) if !v6 => vp_dns::wire::build_a_response(query, *ip),
+            IpAddr::V6(ip) if v6 => vp_dns::wire::build_aaaa_response(query, *ip),
+            _ => continue,
+        };
+        if response.len() + answer.len() - header > 512 { break; }
+        response.extend_from_slice(&answer[header..]);
+        count += 1;
+    }
+    response[6..8].copy_from_slice(&count.to_be_bytes());
+    response
 }
 
 fn parse_ptr_name(name: &str) -> Option<std::net::Ipv4Addr> {
@@ -979,6 +1089,48 @@ mod tests {
             [vec![3], b"ptr".to_vec(), vec![4], b"test".to_vec(), vec![0]].concat();
         let tail = &reply[reply.len() - expect.len()..];
         assert_eq!(tail, &expect[..], "PTR rdata 应含域名标签");
+    }
+
+    /// 实时 DNS 句柄：热重载 swap 之后，TUN 数据面的 DNS 应答立刻跟着换，
+    /// 不用重建 TUN。之前数据面把启动时的 resolver/filter/ipv6 克隆一份存死，
+    /// DNS 设置热重载后 TUN 仍按旧配置应答。
+    #[tokio::test]
+    async fn tun_dns_uses_live_handle_after_reload() {
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
+        let handle = Arc::new(vp_dns::DnsRuntimeHandle::new(
+            Arc::new(Resolver::new(vec![])),
+            Some(pool.clone()),
+            Vec::new(),
+            false,
+        ));
+        let live = LiveDns::Handle(handle.clone());
+
+        // 初始：Fake-IP 开、ipv6 关
+        let (_, _, ipv6, fake_ip) = live.snapshot(true);
+        assert!(!ipv6);
+        assert!(fake_ip, "句柄里有池 → Fake-IP 视为开启");
+
+        // 热重载把 Fake-IP 关掉（swap 成 None）+ ipv6 打开
+        handle.swap(
+            Arc::new(Resolver::new(vec![])),
+            None,
+            vec!["+.lan".into()],
+            true,
+        );
+        let (_, filter, ipv6, fake_ip) = live.snapshot(true);
+        assert!(ipv6, "ipv6 随快照更新");
+        assert!(!fake_ip, "池被清掉后数据面不得再按 Fake-IP 应答");
+        assert_eq!(filter.as_slice(), ["+.lan"], "过滤名单随快照更新");
+
+        // 没有句柄时仍用启动快照
+        let fixed = LiveDns::Fixed {
+            resolver: Arc::new(Resolver::new(vec![])),
+            filter: Arc::new(Vec::new()),
+            ipv6: false,
+        };
+        let (_, _, ipv6, fake_ip) = fixed.snapshot(true);
+        assert!(!ipv6);
+        assert!(fake_ip);
     }
 
     /// #08：数据面健康状态要如实反映异常退出，供宿主上报与恢复。

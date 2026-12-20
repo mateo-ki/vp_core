@@ -363,6 +363,9 @@ impl From<VpIr> for Config {
             fake_ip_range: ir.dns.fake_ip.as_ref().map(|f| f.ip_range.clone()),
             fake_ip_filter: ir.dns.fake_ip.map(|f| f.filters).unwrap_or_default(),
             enhanced_mode: None,
+            cache_enabled: true,
+            independent_cache: true,
+            disable_cache: false,
         };
 
         let tun = ir.tun.map(|t| TunCfg {

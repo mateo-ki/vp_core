@@ -478,7 +478,7 @@ struct JuicityPacketConn {
     send: Mutex<quinn::SendStream>,
     first_sent: AtomicBool,
     recv: quinn::RecvStream,
-    /// 未读完的帧缓冲区：recv 被取消重轮询时不丢半帧（#07 公平调度前提）
+    /// 未读完的帧缓冲区：recv 被取消重轮询时不丢半帧（公平调度前提）
     pending: Vec<u8>,
 }
 
@@ -983,7 +983,7 @@ mod tests {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
-    /// #07 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
+    /// 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
     #[test]
     fn juicity_udp_reply_parser_handles_partial_frames() {
         // IPv4：atyp=0x01, 4B ip, 2B port, len(2), payload

@@ -9,6 +9,11 @@ pub struct Stats {
     pub connections: AtomicI64,
     pub upload: AtomicU64,
     pub download: AtomicU64,
+    /// 最近一次成功转发数据的时刻（Unix 毫秒，0 = 还没有流量）。
+    ///
+    /// 健康检查要能回答"现在到底还有没有在转发"，只看累计字节数看不出
+    /// 隧道是不是已经僵死。这里只做一次原子写入，不在数据面热路径上加锁。
+    pub last_forward_ms: AtomicU64,
     /// 连接资源预算（缺省不限；服务端配置后生效）
     pub conn_budget: ConnBudget,
 }
@@ -24,10 +29,38 @@ impl Stats {
 
     pub fn add_up(&self, n: u64) {
         self.upload.fetch_add(n, Ordering::Relaxed);
+        if n > 0 {
+            self.touch_forward();
+        }
     }
 
     pub fn add_down(&self, n: u64) {
         self.download.fetch_add(n, Ordering::Relaxed);
+        if n > 0 {
+            self.touch_forward();
+        }
+    }
+
+    /// 记录"刚刚有数据被转发"。热路径上只读一次时钟，代价可忽略。
+    fn touch_forward(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.last_forward_ms.store(now, Ordering::Relaxed);
+    }
+
+    /// 最近一次成功转发距今的秒数；还没有任何流量时返回 None。
+    pub fn idle_seconds(&self) -> Option<u64> {
+        let last = self.last_forward_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(last);
+        Some(now.saturating_sub(last) / 1000)
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {

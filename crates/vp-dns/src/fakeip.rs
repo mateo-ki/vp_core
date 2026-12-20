@@ -65,6 +65,10 @@ impl FakeIpPool {
         })
     }
 
+    pub fn same_range(&self, other: &Self) -> bool {
+        self.base == other.base && self.size == other.size
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => {
@@ -309,6 +313,7 @@ pub struct FakeIpPersister {
     pool: FakeIpPool,
     path: PathBuf,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    stopped: std::sync::Arc<std::sync::Mutex<bool>>,
 }
 
 impl FakeIpPersister {
@@ -316,6 +321,8 @@ impl FakeIpPersister {
     pub fn start(pool: FakeIpPool, path: PathBuf) -> Self {
         let _ = pool.load_from_file(&path);
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let stopped = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let stopping = stopped.clone();
         let pool_clone = pool.clone();
         let path_clone = path.clone();
 
@@ -324,12 +331,11 @@ impl FakeIpPersister {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        let guard = stopping.lock().unwrap();
+                        if *guard { break; }
                         let _ = pool_clone.save_to_file(&path_clone);
                     }
-                    _ = &mut stop_rx => {
-                        let _ = pool_clone.save_to_file(&path_clone);
-                        break;
-                    }
+                    _ = &mut stop_rx => break,
                 }
             }
         });
@@ -338,6 +344,7 @@ impl FakeIpPersister {
             pool,
             path,
             stop_tx: Some(stop_tx),
+            stopped,
         }
     }
 
@@ -349,6 +356,8 @@ impl FakeIpPersister {
 
 impl Drop for FakeIpPersister {
     fn drop(&mut self) {
+        // Fence in-flight writes before a new pool takes ownership of this path.
+        *self.stopped.lock().unwrap() = true;
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }

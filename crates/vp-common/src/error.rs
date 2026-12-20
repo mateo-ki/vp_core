@@ -13,6 +13,8 @@ pub enum Error {
     Config(String),
     /// DNS 解析失败
     Dns(String),
+    /// Upstream DNS response without addresses (0 means NODATA).
+    DnsCode(u8),
     /// 不支持的能力
     Unsupported(String),
     /// 插件错误
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Error::Proto(m) => write!(f, "protocol: {m}"),
             Error::ProtoMsg(m) => write!(f, "protocol: {m}"),
             Error::Config(m) => write!(f, "config: {m}"),
+            Error::DnsCode(code) => write!(f, "dns: RCODE {code}"),
             Error::Dns(m) => write!(f, "dns: {m}"),
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
             Error::Plugin(m) => write!(f, "plugin: {m}"),

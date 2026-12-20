@@ -830,7 +830,7 @@ struct SnellPacketConn {
     stream: tokio::sync::Mutex<Box<dyn ProxyStream>>,
     local_addr: SocketAddr,
     target: DstAddr,
-    /// 未读完的帧缓冲：recv 被取消重轮询时不丢半帧（#07 公平调度前提）
+    /// 未读完的帧缓冲：recv 被取消重轮询时不丢半帧（公平调度前提）
     pending: Vec<u8>,
 }
 
@@ -1320,7 +1320,7 @@ mod tests {
         assert_eq!(recv_big, vec![0xa5u8; 64 * 1024]);
     }
 
-    /// #07 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
+    /// 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
     #[test]
     fn snell_udp_reply_parser_handles_partial_frames() {
         // DOMAIN 形式：atyp=0x03, len, host, port, len(2), payload

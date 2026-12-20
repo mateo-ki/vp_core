@@ -75,9 +75,46 @@ pub struct ConfigMeta {
 /// TUN 运行时：热重载可动态增删的 TUN 三件套。
 /// 数据面任务 + fake-ip DNS 服务器任务 + auto-route 路由守卫。
 pub struct TunRuntime {
+    /// 数据面监督任务（内层数据面异常退出时按退避重建）
     pub data_plane: tokio::task::JoinHandle<()>,
     pub dns_server: Option<tokio::task::JoinHandle<()>>,
     pub route_guard: Option<vp_tun::auto_route::AutoRouteGuard>,
+    /// 数据面健康状态（数据面异常退出后由监督任务重建，状态实时可查）
+    pub health: vp_tun::SharedTunHealth,
+    /// 当前内层数据面句柄：停用时一并中止，否则只中止监督任务会把它漏在后台
+    pub inner_data_plane: TunDataPlane,
+}
+
+/// 当前内层数据面任务的中止句柄。监督任务每次重建后更新，
+/// 由 `TunRuntime::shutdown` 停用：中止内层数据面，并让监督任务不再重建。
+#[derive(Clone, Default)]
+pub struct TunDataPlane {
+    current: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TunDataPlane {
+    fn set(&self, handle: &tokio::task::JoinHandle<()>) {
+        let mut slot = self.current.lock().unwrap();
+        if self.is_stopped() {
+            handle.abort();
+        } else {
+            *slot = Some(handle.abort_handle());
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 停用：标记不再重建，并中止当前正在跑的内层数据面任务。
+    pub fn stop(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        let current = self.current.lock().unwrap().take();
+        if let Some(h) = current {
+            h.abort();
+        }
+    }
 }
 
 impl TunRuntime {
@@ -89,6 +126,13 @@ impl TunRuntime {
         if let Some(h) = self.dns_server.take() {
             h.abort();
         }
+        // 主动停用不算异常退出：健康状态如实标为已停止，但保留累计失败次数
+        if let Ok(mut h) = self.health.lock() {
+            h.running = false;
+        }
+        // 内层数据面句柄在监督任务里，abort 监督任务只会把它 drop 掉（脱钩），
+        // 设备 fd 还开着、转发还在跑。先停内层数据面，再中止监督任务。
+        self.inner_data_plane.stop();
         self.data_plane.abort();
     }
 }
@@ -247,11 +291,16 @@ async fn start_tun_runtime(
         }
     }
 
-    let data_plane = tun_in
+    // 先同步建一次设备：创建失败要立刻返回 Err（热重载路径据此上报），
+    // 不能留给后台监督任务吞掉。成功后再交给监督任务持续守护。
+    let first = tun_in
         .clone()
-        .start_with_handle(ctx)
+        .start_with_handle(ctx.clone())
         .await
         .map_err(|e| Error::Other(format!("TUN 启动失败（需要管理员权限）: {e}")))?;
+    let health = tun_in.health();
+    let (data_plane, inner_data_plane) =
+        spawn_tun_supervisor(tun_in.clone(), ctx, health.clone(), first);
     info!("TUN 模式已启动（{}）", tun_cfg.address);
     let mut route_guard = None;
     if tun_cfg.auto_route {
@@ -282,7 +331,103 @@ async fn start_tun_runtime(
         data_plane,
         dns_server: dns_server_handle,
         route_guard,
+        health,
+        inner_data_plane,
     })
+}
+
+/// TUN 数据面监督任务：数据面异常退出后按退避重建，连续失败到上限就停手
+/// 并保留错误，避免"VPN 显示已连接但流量全断"的静默故障。
+///
+/// 数据面健康状态由 `vp_tun::TunHealth` 统一维护：`running`（当前是否有活着的
+/// 数据面）、`error`（最近一次异常原因）、`failures`（累计异常退出次数）。
+fn spawn_tun_supervisor(
+    tun_in: Arc<vp_tun::TunInbound>,
+    ctx: InboundCtx,
+    health: vp_tun::SharedTunHealth,
+    first: tokio::task::JoinHandle<()>,
+) -> (tokio::task::JoinHandle<()>, TunDataPlane) {
+    supervise_tun(ctx.conns.clone(), health, first, move || {
+        tun_in.clone().start_with_handle(ctx.clone())
+    })
+}
+
+fn supervise_tun<F, Fut>(
+    conns: Arc<ConnTable>,
+    health: vp_tun::SharedTunHealth,
+    first: tokio::task::JoinHandle<()>,
+    mut restart: F,
+) -> (tokio::task::JoinHandle<()>, TunDataPlane)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<tokio::task::JoinHandle<()>>> + Send,
+{
+    let inner_data_plane = TunDataPlane::default();
+    inner_data_plane.set(&first);
+    let inner = inner_data_plane.clone();
+    let supervisor = tokio::spawn(async move {
+        let mut handle = first;
+        let mut attempts = 0;
+        loop {
+            let started = tokio::time::Instant::now();
+            let exit = handle.await;
+            if inner.is_stopped() {
+                return;
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(60) {
+                attempts = 0;
+            }
+            {
+                let mut h = health.lock().unwrap();
+                h.running = false;
+                if h.error.is_none() {
+                    h.failures = h.failures.saturating_add(1);
+                    h.error = Some(match exit {
+                        Ok(()) => "TUN 数据面意外停止".into(),
+                        Err(_) => "TUN 数据面任务异常".into(),
+                    });
+                }
+            }
+            conns.close_all();
+            // Only await a newly created task. A failed open has no task to join.
+            loop {
+                if attempts >= TUN_RESTART_LIMIT {
+                    warn!("TUN 数据面无法恢复，通知宿主释放 VPN");
+                    return;
+                }
+                attempts += 1;
+                let delay = std::time::Duration::from_millis(tun_restart_backoff(attempts));
+                tokio::time::sleep(delay).await;
+                if inner.is_stopped() {
+                    return;
+                }
+                match restart().await {
+                    Ok(next) => {
+                        inner.set(&next);
+                        handle = next;
+                        break;
+                    }
+                    Err(e) => {
+                        let mut h = health.lock().unwrap();
+                        h.running = false;
+                        h.failures = h.failures.saturating_add(1);
+                        h.error = Some(format!("TUN 数据面重建失败: {e}"));
+                    }
+                }
+            }
+        }
+    });
+    (supervisor, inner_data_plane)
+}
+
+/// 数据面连续异常退出的自动恢复上限
+const TUN_RESTART_LIMIT: u32 = 5;
+/// 首次重建退避（毫秒），之后指数退避，最慢 12.8s 一次
+const TUN_RESTART_BACKOFF_MS: u64 = 200;
+/// 第 `round` 次重建前的等待时间：200ms 起步指数增长，128 倍封顶。
+fn tun_restart_backoff(round: u32) -> u64 {
+    let shift = round.saturating_sub(1).min(6);
+    TUN_RESTART_BACKOFF_MS.saturating_mul(1u64 << shift)
 }
 
 /// TUN 运行时健康状态（供宿主、GUI 与 GET /configs 实时获知真实运行状态）
@@ -294,6 +439,8 @@ pub struct TunStatus {
     pub dns_hijack: bool,
     pub auto_route: bool,
     pub error: Option<String>,
+    /// 数据面异常退出后自动恢复的次数；>0 说明发生过隧道中断
+    pub failures: u32,
 }
 
 /// 独立 DNS 服务端运行时健康状态

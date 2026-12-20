@@ -250,6 +250,17 @@ pub extern "system" fn Java_com_vpcore_VPCore_cancelStartup(
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vpcore_VPCore_tunTerminated(
+    _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void,
+) -> u8 {
+    let guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(core) = guard.as_ref() else { return 1 };
+    let tun = core.app.tun_runtime.read().unwrap_or_else(|e| e.into_inner());
+    u8::from(tun.as_ref().is_none_or(|rt| rt.data_plane.is_finished()))
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_vpcore_VPCore_attachTun(
     _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void, fd: i32,
 ) -> i32 {

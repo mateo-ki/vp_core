@@ -510,10 +510,7 @@ pub fn parse_http_host(buf: &[u8]) -> Option<String> {
 /// 异步窥探流首包：读取至多 4KB 数据并在限定超时时间内解析 SNI / Host；
 /// 扩容至 4KB 可无损容纳现代 Chrome 124+ 携带后量子（Post-Quantum Kyber / ML-KEM-768）与 ECH 的膨胀 ClientHello。
 /// 无论是否匹配成功，均返回还原后的无损 `Box<dyn ProxyStream>`。
-/// TCP 首包嗅探 + 短缓存兜底，返回 `(域名, 是否来自缓存, 流)`。
-///
-/// 顺序永远是"先嗅探本次连接，嗅不到才查缓存"：共享 IP 上复用别的连接的
-/// 嗅探结论会直接把流量分到错误的出站。缓存条目只在成功嗅到域名时写入。
+/// 共享 IP 上其他连接的域名不能作为当前连接目标。保留原 API 返回结构。
 pub async fn sniff_tcp_stream_cached(
     stream: Box<dyn ProxyStream>,
     dst_ip: IpAddr,
@@ -524,9 +521,7 @@ pub async fn sniff_tcp_stream_cached(
         sniff_cache_put(SniffProto::Tcp, dst_ip, dst_port, domain.clone());
         return (Some(domain), false, peeked);
     }
-    let cached = sniff_cache_get(SniffProto::Tcp, dst_ip, dst_port);
-    let from_cache = cached.is_some();
-    (cached, from_cache, peeked)
+    (None, false, peeked)
 }
 
 pub async fn sniff_stream(
@@ -578,12 +573,12 @@ mod tests {
         // TCP 的结论不能给 QUIC 用
         assert_eq!(sniff_cache_get(SniffProto::Udp, ip, 443), None);
 
-        // 本次嗅不到（客户端没发言）才回落到缓存
+        // 当前连接未发言，不能复用共享 IP 的其他域名
         let (client, server) = tokio::io::duplex(4096);
         let (domain, from_cache, _peeked) =
             sniff_tcp_stream_cached(Box::new(server), ip, 443).await;
-        assert_eq!(domain.as_deref(), Some("second.example"));
-        assert!(from_cache);
+        assert!(domain.is_none());
+        assert!(!from_cache);
         drop(client);
 
         // 清理后不再兜底

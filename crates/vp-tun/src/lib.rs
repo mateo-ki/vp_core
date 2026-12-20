@@ -63,6 +63,47 @@ impl Default for TunConfig {
     }
 }
 
+/// TUN 数据面健康状态。
+///
+/// 数据面任务异常退出（设备 fd 失效、ipstack 永久失败等）时更新这份状态：
+/// 宿主与 `GET /configs` 能看到真实运行情况，监督任务据此重启数据面，
+/// 而不是只打一条告警日志后静默断流。
+#[derive(Debug, Clone, Default)]
+pub struct TunHealth {
+    pub running: bool,
+    /// 最近一次异常退出的原因；正常停止时为 None
+    pub error: Option<String>,
+    /// 累计异常退出次数
+    pub failures: u32,
+}
+
+impl TunHealth {
+    fn mark_running(&mut self) {
+        self.running = true;
+        self.error = None;
+    }
+
+    fn mark_failed(&mut self, reason: String) {
+        self.running = false;
+        self.failures = self.failures.saturating_add(1);
+        self.error = Some(reason);
+    }
+
+    fn mark_stopped(&mut self) {
+        self.running = false;
+    }
+}
+
+/// 数据面任务与外部观察者共享的健康状态。
+pub type SharedTunHealth = Arc<std::sync::Mutex<TunHealth>>;
+
+pub fn new_tun_health() -> SharedTunHealth {
+    Arc::new(std::sync::Mutex::new(TunHealth {
+        running: true,
+        ..Default::default()
+    }))
+}
+
 pub struct TunInbound {
     cfg: TunConfig,
     tag: Arc<str>,
@@ -70,6 +111,7 @@ pub struct TunInbound {
     resolver: Option<Arc<Resolver>>,
     fake_ip_filter: Vec<String>,
     ipv6: bool,
+    health: SharedTunHealth,
 }
 
 impl TunInbound {
@@ -81,7 +123,13 @@ impl TunInbound {
             resolver: None,
             fake_ip_filter: Vec::new(),
             ipv6: false,
+            health: new_tun_health(),
         }
+    }
+
+    /// 共享的数据面健康状态（由宿主/监督任务读取）
+    pub fn health(&self) -> SharedTunHealth {
+        self.health.clone()
     }
 
     pub fn with_dns(
@@ -108,6 +156,7 @@ impl TunInbound {
             resolver: None,
             fake_ip_filter: Vec::new(),
             ipv6: false,
+            health: new_tun_health(),
         }
     }
 }
@@ -152,10 +201,18 @@ impl TunInbound {
             "TUN 已启动: {} mtu={} fakeip={}",
             cfg.address, cfg.mtu, cfg.fake_ip_range
         );
+        let health = self.health.clone();
+        health.lock().unwrap().mark_running();
         Ok(tokio::spawn(async move {
-            if let Err(e) = run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dev).await
-            {
-                warn!("TUN 数据面退出: {e}");
+            // 数据面异常退出必须留下可观测的痕迹：只打一条 warn 再无人知晓，
+            // 表现为"VPN 显示已连接但全部流量不通"。
+            let outcome = run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dev).await;
+            match outcome {
+                Ok(()) => health.lock().unwrap().mark_stopped(),
+                Err(e) => {
+                    warn!("TUN 数据面异常退出: {e}");
+                    health.lock().unwrap().mark_failed(e.to_string());
+                }
             }
         }))
     }
@@ -269,6 +326,63 @@ async fn create_tun_device(cfg: &TunConfig) -> Result<Box<dyn vp_core::ProxyStre
     Ok(Box::new(vp_core::stream::Opaque(dev)))
 }
 
+// ipstack only selects successful reads. Signal EOF and device errors to
+// the owner as well, so a broken fd cannot leave accept() waiting forever.
+struct WatchedTun<D> {
+    dev: D,
+    failed: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+impl<D: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WatchedTun<D> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        let before = buf.remaining();
+        let result = std::pin::Pin::new(&mut this.dev).poll_read(cx, buf);
+        let reason = match &result {
+            Poll::Ready(Ok(())) if before > 0 && before == buf.remaining() => "TUN EOF".into(),
+            Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => format!("TUN read: {e}"),
+            _ => return result,
+        };
+        if let Some(tx) = this.failed.take() {
+            let _ = tx.send(reason);
+        }
+        Poll::Pending
+    }
+}
+
+impl<D: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WatchedTun<D> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().dev).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().dev).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().dev).poll_shutdown(cx)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with_device<D>(
     cfg: TunConfig,
@@ -295,16 +409,16 @@ where
     tcp_cfg.read_buffer_size = 256 * 1024;
     tcp_cfg.max_unacked_bytes = 1024 * 1024;
     stack_cfg.with_tcp_config(tcp_cfg);
-    let mut stack = IpStack::new(stack_cfg, dev);
+    let (tx, mut failure) = tokio::sync::oneshot::channel();
+    let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
 
     loop {
-        let stream = match stack.accept().await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("ipstack accept 失败: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
+        let stream = tokio::select! {
+            reason = &mut failure => {
+                return Err(Error::Other(reason.unwrap_or_else(|_| "TUN driver stopped".into())));
             }
+            // ipstack 1.0.1 returns AcceptError only when its channel is closed.
+            stream = stack.accept() => stream.map_err(|e| Error::Other(format!("TUN accept: {e}")))?,
         };
         let ctx = ctx.clone();
         let tag = tag.clone();
@@ -505,13 +619,6 @@ async fn dispatch_udp(
                 );
             }
         }
-        if domain.is_none() {
-            domain =
-                vp_core::sniff::sniff_cache_get(vp_core::SniffProto::Udp, dst_ip, sess.dst.port);
-            if let Some(d) = &domain {
-                debug!("tun quic sniff: 缓存兜底 {} -> {}", sess.dst, d);
-            }
-        }
         if let Some(domain) = domain {
             sess.dst.host = vp_common::Host::Domain(domain);
         }
@@ -569,63 +676,67 @@ async fn dispatch_udp(
         vp_common::Host::Ip(ip) => SocketAddr::new(*ip, sess.dst.port),
         vp_common::Host::Domain(_) => SocketAddr::new(udp.peer_addr().ip(), sess.dst.port),
     };
-    if let Some(n) = first_n {
-        let pkt = UdpPacket {
-            src: dst_addr,
-            dst: dst_addr,
-            data: up_buf[..n].to_vec().into(),
-        };
-        if conn.send(&pkt).await.is_err() {
-            ctx.conns.remove(rc.id);
-            return Ok(());
-        }
-        rc.up
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        ctx.stats.add_up(n as u64);
-    }
-    let idle_timeout = std::time::Duration::from_secs(60);
+    // Cancel the entire session, including the first send and blocked writes.
     let cancel = rc.cancel.clone();
-    loop {
-        tokio::select! {
-            biased;
-            // 连接被关闭（kill / close_all / 网络切换）时立即退出，释放出站会话
-            _ = cancel.cancelled() => break,
-            up = udp.read(&mut up_buf) => {
-                match up {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let pkt = UdpPacket {
-                            src: dst_addr,
-                            dst: dst_addr,
-                            data: up_buf[..n].to_vec().into(),
-                        };
-                        if conn.send(&pkt).await.is_err() {
-                            break;
+    let forward = async {
+        if let Some(n) = first_n {
+            let pkt = UdpPacket {
+                src: dst_addr,
+                dst: dst_addr,
+                data: up_buf[..n].to_vec().into(),
+            };
+            if conn.send(&pkt).await.is_err() {
+                return;
+            }
+            rc.up
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            ctx.stats.add_up(n as u64);
+        }
+        let idle_timeout = std::time::Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                up = udp.read(&mut up_buf) => {
+                    match up {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let pkt = UdpPacket {
+                                src: dst_addr,
+                                dst: dst_addr,
+                                data: up_buf[..n].to_vec().into(),
+                            };
+                            if conn.send(&pkt).await.is_err() {
+                                break;
+                            }
+                            rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                            ctx.stats.add_up(n as u64);
                         }
-                        rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                        ctx.stats.add_up(n as u64);
                     }
                 }
-            }
-            r = conn.recv() => {
-                match r {
-                    Ok(pkt) => {
-                        use tokio::io::AsyncWriteExt;
-                        if udp.write_all(&pkt.data).await.is_err() {
-                            break;
+                r = conn.recv() => {
+                    match r {
+                        Ok(pkt) => {
+                            use tokio::io::AsyncWriteExt;
+                            if udp.write_all(&pkt.data).await.is_err() {
+                                break;
+                            }
+                            rc.down
+                                .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            ctx.stats.add_down(pkt.data.len() as u64);
                         }
-                        rc.down
-                            .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                        ctx.stats.add_down(pkt.data.len() as u64);
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
-            _ = tokio::time::sleep(idle_timeout) => {
-                // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
-                break;
+                _ = tokio::time::sleep(idle_timeout) => {
+                    // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
+                    break;
+                }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = forward => {}
     }
     ctx.conns.remove(rc.id);
     Ok(())
@@ -859,5 +970,48 @@ mod tests {
             [vec![3], b"ptr".to_vec(), vec![4], b"test".to_vec(), vec![0]].concat();
         let tail = &reply[reply.len() - expect.len()..];
         assert_eq!(tail, &expect[..], "PTR rdata 应含域名标签");
+    }
+
+    /// #08：数据面健康状态要如实反映异常退出，供宿主上报与恢复。
+    #[test]
+    fn tun_health_tracks_failures() {
+        let h = new_tun_health();
+        {
+            let g = h.lock().unwrap();
+            assert!(g.running);
+            assert_eq!(g.failures, 0);
+            assert!(g.error.is_none());
+        }
+        // 状态对象是共享的：拿到句柄的一侧能看到更新
+        let another = h.clone();
+        h.lock().unwrap().mark_failed("device gone".into());
+        let g = another.lock().unwrap();
+        assert!(!g.running);
+        assert_eq!(g.failures, 1);
+        assert_eq!(g.error.as_deref(), Some("device gone"));
+        drop(g);
+
+        h.lock().unwrap().mark_running();
+        let g = h.lock().unwrap();
+        assert!(g.running, "重建成功后应恢复 running");
+        assert!(g.error.is_none(), "恢复后清掉上次错误");
+        assert_eq!(g.failures, 1, "累计失败次数保留");
+        drop(g);
+
+        h.lock().unwrap().mark_stopped();
+        assert!(!h.lock().unwrap().running);
+    }
+}
+
+#[tokio::test]
+async fn tun_eof_notifies_supervisor() {
+    let (dev, peer) = tokio::io::duplex(32);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut stack = IpStack::new(IpStackConfig::default(), WatchedTun { dev, failed: Some(tx) });
+    drop(peer);
+    tokio::select! {
+        reason = rx => assert_eq!(reason.unwrap(), "TUN EOF"),
+        _ = stack.accept() => panic!("unexpected stream"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("silent EOF"),
     }
 }

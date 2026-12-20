@@ -1976,3 +1976,98 @@ rules:
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// #08：数据面重建按指数退避，不能在几百毫秒内把重试额度打完。
+#[test]
+fn tun_restart_backoff_grows_and_caps() {
+    assert_eq!(tun_restart_backoff(1), 200);
+    assert_eq!(tun_restart_backoff(2), 400);
+    assert_eq!(tun_restart_backoff(3), 800);
+    assert_eq!(tun_restart_backoff(5), 3_200);
+    // 128 倍封顶，之后不再增长
+    assert_eq!(tun_restart_backoff(7), 12_800);
+    assert_eq!(tun_restart_backoff(20), 12_800);
+}
+
+/// #08：停用后共享槽里的内层数据面被中止，监督任务也不再重建。
+#[tokio::test]
+async fn tun_data_plane_stop_aborts_inner_handle() {
+    let slot = TunDataPlane::default();
+    let inner = tokio::spawn(async {
+        std::future::pending::<()>().await;
+    });
+    slot.set(&inner);
+    assert!(!slot.is_stopped());
+
+    let watcher = slot.clone();
+    slot.stop();
+    assert!(watcher.is_stopped());
+    // 内层任务被 abort 后 is_finished 立刻为真（不再持有设备 fd 跑着）
+    for _ in 0..100 {
+        if inner.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(inner.is_finished(), "停用时必须中止内层数据面");
+    // 槽已清空，重复 stop 不出错
+    slot.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_exhausts_retries_without_repolling_finished_task() {
+    let app = App::start(CFG, Format::Yaml, &std::env::temp_dir(), false).await.unwrap();
+    let ctx = InboundCtx {
+        router: app.router.clone(),
+        stats: app.stats.clone(),
+        conns: app.conns.clone(),
+    };
+    let cfg = vp_tun::TunConfig { fd: Some(-1), ..Default::default() };
+    let tun = Arc::new(vp_tun::TunInbound::new(cfg, "tun"));
+    let health = tun.health();
+    let (task, _) = spawn_tun_supervisor(tun, ctx, health.clone(), tokio::spawn(async {}));
+    tokio::time::timeout(std::time::Duration::from_secs(12), task).await.unwrap().unwrap();
+    let state = health.lock().unwrap();
+    assert!(!state.running);
+    assert_eq!(state.failures, TUN_RESTART_LIMIT + 1);
+    assert!(state.error.as_ref().unwrap().contains("重建失败"));
+}
+
+#[tokio::test]
+async fn stop_wins_against_late_device_creation() {
+    let slot = TunDataPlane::default();
+    slot.stop();
+    let task = tokio::spawn(std::future::pending::<()>());
+    slot.set(&task);
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn supervisor_recovers_after_failed_open_and_stops_cleanly() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut attempts = 0;
+    let (task, slot) = supervise_tun(
+        Arc::new(ConnTable::new()),
+        vp_tun::new_tun_health(),
+        tokio::spawn(async {}),
+        move || {
+            attempts += 1;
+            let n = attempts;
+            let tx = tx.clone();
+            async move {
+                if n == 1 {
+                    return Err(Error::Other("first open failed".into()));
+                }
+                Ok(tokio::spawn(async move {
+                    tx.send(n).await.unwrap();
+                    std::future::pending::<()>().await;
+                }))
+            }
+        },
+    );
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap();
+    assert_eq!(opened, Some(2));
+    slot.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(1), task).await.unwrap().unwrap();
+}

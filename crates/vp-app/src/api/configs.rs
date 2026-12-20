@@ -32,7 +32,15 @@ pub(crate) async fn handle_configs_get(
     st: &ApiState,
     router: &vp_router::Router,
 ) {
-    let tun_st = st.tun_status.read().unwrap().clone();
+    let mut tun_st = st.tun_status.read().unwrap().clone();
+    // 数据面真实健康状态（数据面异常退出后这里会立刻反映出来，而不是一直报 running）
+    if let Some(rt) = st.tun_runtime.read().unwrap().as_ref() {
+        if let Ok(health) = rt.health.lock() {
+            tun_st.running = health.running && !rt.data_plane.is_finished();
+            tun_st.error = health.error.clone();
+            tun_st.failures = health.failures;
+        }
+    }
     let dns_st = st.dns_status.read().unwrap().clone();
     let restart_fields = st.restart_required_fields.read().unwrap().clone();
     reply(

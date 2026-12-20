@@ -273,13 +273,30 @@ impl Group {
     }
 
     pub fn member_states(&self) -> Vec<(Arc<str>, Option<u32>, bool)> {
-        let delay = self.delay_ms.lock().unwrap();
         let alive = self.alive.lock().unwrap();
+        let delay = self.delay_ms.lock().unwrap();
         self.member_names
             .iter()
             .enumerate()
             .map(|(i, n)| (n.clone(), delay[i], alive[i]))
             .collect()
+    }
+
+    /// Manual group tests use only this round's successful samples. Keep the
+    /// parent selector on this group so periodic checks can still move it.
+    pub fn select_fastest_probe(&self, delay: impl Fn(&str) -> Option<u64>) {
+        if self.ty != GroupType::UrlTest {
+            return;
+        }
+        let best = self.member_names.iter().enumerate().filter_map(|(i, name)| {
+            if matches!(name.as_ref(), "DIRECT" | "REJECT") {
+                return None;
+            }
+            delay(name).filter(|ms| *ms > 0).map(|ms| (ms, i))
+        }).min();
+        if let Some((_, index)) = best {
+            self.selected.store(index, Ordering::Relaxed);
+        }
     }
 
     /// 手动触发全部成员测速（API delay 接口）
@@ -1294,6 +1311,12 @@ mod tests {
         assert_eq!(g.selected_name().as_ref(), "a");
         // b 只快 10ms < tolerance 50：不切换
         g.apply_probe_results(&[Some(105), Some(95)]);
+        assert_eq!(g.selected_name().as_ref(), "a");
+        g.select_fastest_probe(|name| Some(if name == "a" { 105 } else { 95 }));
+        assert_eq!(g.selected_name().as_ref(), "b");
+        g.select_fastest_probe(|_| Some(0));
+        assert_eq!(g.selected_name().as_ref(), "b");
+        g.apply_probe_results(&[Some(80), None]);
         assert_eq!(g.selected_name().as_ref(), "a");
         // b 快 100ms > tolerance：切换
         g.apply_probe_results(&[Some(200), Some(90)]);

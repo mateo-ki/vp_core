@@ -167,6 +167,7 @@ pub(crate) async fn handle_group_delay(
                 results.insert(m, json!(delay));
             }
         }
+        g.select_fastest_probe(|name| results.get(name)?.as_u64());
         reply(stream, 200, "OK", &serde_json::Value::Object(results)).await;
     } else {
         reply(stream, 404, "Not Found", &json!({"message": "not found"})).await;

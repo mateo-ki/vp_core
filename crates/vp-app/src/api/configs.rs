@@ -46,7 +46,10 @@ pub(crate) async fn handle_configs_get(
     let restart_fields = st.restart_required_fields.read().unwrap().clone();
     // 轻量健康检查字段：宿主按需读取即可判断"内核活着但数据面已经不动了"，
     // 不需要持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
-    let last_forward_ms = st.stats.last_forward_ms.load(std::sync::atomic::Ordering::Relaxed);
+    let last_forward_ms = st
+        .stats
+        .last_forward_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
     let idle_seconds = st.stats.idle_seconds();
     let active_connections = st.stats.snapshot().connections;
     let exit_outbound = router.effective_outbound_name();

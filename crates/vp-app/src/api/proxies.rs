@@ -252,12 +252,7 @@ pub(crate) async fn handle_batch_delay(
     // （几百节点会瞬间打满 socket 与 CPU），改为固定工作池；单节点超时预算不变。
     const BATCH_WORKERS: usize = vp_router::group::PROBE_WORKERS;
     let queue = std::sync::Arc::new(std::sync::Mutex::new(names.into_iter()));
-    let worker_count = BATCH_WORKERS.min(
-        queue
-            .lock()
-            .map(|q| q.len())
-            .unwrap_or(0),
-    );
+    let worker_count = BATCH_WORKERS.min(queue.lock().map(|q| q.len()).unwrap_or(0));
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..worker_count {
         let queue = queue.clone();

@@ -65,9 +65,7 @@ rule-providers:
     interval: 1
 "#
     );
-    let app = App::start(&cfg, Format::Yaml, &dir, true)
-        .await
-        .unwrap();
+    let app = App::start(&cfg, Format::Yaml, &dir, true).await.unwrap();
     assert_eq!(app.background_tasks.rule_refresh_len(), 1);
     assert_eq!(app.background_tasks.live_proxy_refresh_len(), 1);
 

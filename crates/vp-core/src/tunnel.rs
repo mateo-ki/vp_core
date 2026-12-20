@@ -127,7 +127,11 @@ impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountWrite<'_, S> {
         if let Poll::Ready(Ok(n)) = result {
             this.counter.fetch_add(n as u64, Ordering::Relaxed);
             if let Some((stats, download)) = this.global {
-                if download { stats.add_down(n as u64); } else { stats.add_up(n as u64); }
+                if download {
+                    stats.add_down(n as u64);
+                } else {
+                    stats.add_up(n as u64);
+                }
             }
         }
         result
@@ -145,7 +149,9 @@ impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountWrite<'_, S> {
 // Flush buffered transports when reads stall. Each direction keeps its own
 // half-close and can resize only between completed writes.
 async fn adaptive_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    mut reader: R, mut writer: W, download: bool,
+    mut reader: R,
+    mut writer: W,
+    download: bool,
 ) -> io::Result<()> {
     let mut buf = vp_common::budget::RelayBuffer::new(download)
         .ok_or_else(|| io::Error::other("TCP buffer budget exhausted"))?;
@@ -169,10 +175,17 @@ async fn adaptive_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let n = if expanded {
             match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
                 Ok(n) => n?,
-                Err(_) => { buf.observe(0); continue; }
+                Err(_) => {
+                    buf.observe(0);
+                    continue;
+                }
             }
-        } else { read.await? };
-        if n == 0 { return writer.shutdown().await; }
+        } else {
+            read.await?
+        };
+        if n == 0 {
+            return writer.shutdown().await;
+        }
         writer.write_all(&buf.data[..n]).await?;
         dirty = true;
         buf.observe(n);
@@ -480,9 +493,9 @@ async fn pump<R, W>(
 {
     const MAX_CHAIN: usize = 4;
     let mut bufs: Vec<vp_common::bufpool::PooledBuf> = Vec::with_capacity(MAX_CHAIN);
-    let acquire = || vp_common::budget::try_acquire(
-        vp_common::ResourceKind::Tcp, vp_common::bufpool::BUF_SIZE,
-    );
+    let acquire = || {
+        vp_common::budget::try_acquire(vp_common::ResourceKind::Tcp, vp_common::bufpool::BUF_SIZE)
+    };
     let Some(initial) = acquire() else {
         cancel.cancel();
         return;

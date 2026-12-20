@@ -208,7 +208,10 @@ pub fn get_udp_buf() -> Option<UdpRecvBuf> {
             Err(cur) => peak = cur,
         }
     }
-    Some(UdpRecvBuf { buf: Some(buf), permit: Some(permit) })
+    Some(UdpRecvBuf {
+        buf: Some(buf),
+        permit: Some(permit),
+    })
 }
 
 pub fn udp_pool_stats() -> UdpBufPoolStats {
@@ -230,12 +233,18 @@ pub struct UdpRecvBuf {
 impl UdpRecvBuf {
     /// 可写视图（整块 64KB）
     pub fn buf_mut(&mut self) -> &mut [u8] {
-        self.buf.as_mut().expect("buffer already released").as_mut_slice()
+        self.buf
+            .as_mut()
+            .expect("buffer already released")
+            .as_mut_slice()
     }
 
     /// 只读视图（整块 64KB，读收到的字节时自行切片）
     pub fn buf(&self) -> &[u8] {
-        self.buf.as_ref().expect("buffer already released").as_slice()
+        self.buf
+            .as_ref()
+            .expect("buffer already released")
+            .as_slice()
     }
 }
 

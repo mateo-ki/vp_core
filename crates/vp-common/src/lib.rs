@@ -8,7 +8,7 @@ pub mod stats;
 
 pub use addr::{DstAddr, Host};
 pub use budget::{BudgetPermit, Kind as ResourceKind};
-pub use bufpool::{get_buf, get_udp_buf, udp_pool_stats, UdpRecvBuf};
+pub use bufpool::{UdpRecvBuf, get_buf, get_udp_buf, udp_pool_stats};
 pub use error::{Error, Result};
 pub use stats::{ConnBudget, ConnPermit, ResourceLimits, Stats, StatsSnapshot};
 

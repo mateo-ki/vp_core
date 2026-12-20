@@ -432,7 +432,12 @@ mod tests {
             _ = &mut send => panic!("send completed before cancellation"),
             _ = tokio::task::yield_now() => sender.cancel.cancel(),
         }
-        assert!(tokio::time::timeout(Duration::from_secs(1), send).await.unwrap().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), send)
+                .await
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(sender.stats.snapshot().upload, 0);
     }
 

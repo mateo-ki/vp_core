@@ -186,7 +186,8 @@ impl DnsGate {
         let lookup = async {
             let role = {
                 let mut s = self.state.lock().unwrap();
-                if cache && let Some((until, bytes, _)) = s.failures.get(&key)
+                if cache
+                    && let Some((until, bytes, _)) = s.failures.get(&key)
                     && *until > Instant::now()
                 {
                     HITS.fetch_add(1, Relaxed);
@@ -210,7 +211,9 @@ impl DnsGate {
                     ACTIVE.fetch_add(1, Relaxed);
                     let _running = Running;
                     let bytes = Arc::<[u8]>::from(resolve.await);
-                    if cache { self.remember(key.clone(), bytes.clone()); }
+                    if cache {
+                        self.remember(key.clone(), bytes.clone());
+                    }
                     leader.tx.send_replace(Some(bytes.clone()));
                     Some(bytes)
                 }
@@ -326,7 +329,8 @@ mod tests {
         assert_eq!(
             g.answer_with_cache(&other, Instant::now() + TIMEOUT, false, async {
                 build_empty_response(&other)
-            }).await,
+            })
+            .await,
             build_empty_response(&other)
         );
         other[2] ^= 1;

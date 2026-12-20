@@ -299,4 +299,3 @@ pub unsafe extern "C" fn Java_com_vpcore_VPCore_version(
     unsafe { crate::vp_free_string(ver_ptr) };
     res
 }
-

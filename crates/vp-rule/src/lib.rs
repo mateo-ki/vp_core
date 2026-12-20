@@ -1099,8 +1099,7 @@ mod tests {
         static GEOIP: Option<geoip::GeoIpDb> = None;
         #[cfg(feature = "geoip")]
         static ASN: Option<asn::AsnDb> = None;
-        static PROVIDERS: std::sync::OnceLock<provider::ProviderMap> =
-            std::sync::OnceLock::new();
+        static PROVIDERS: std::sync::OnceLock<provider::ProviderMap> = std::sync::OnceLock::new();
         let sub = SUB.get_or_init(|| {
             let mut m = HashMap::new();
             m.insert("sub1".to_string(), vec!["MATCH,DIRECT".to_string()]);

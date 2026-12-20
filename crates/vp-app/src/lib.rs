@@ -20,7 +20,8 @@ use vp_protocol::{InboundKind, OutboundDeps, build_inbound_with_gate, build_outb
 use vp_router::{Router as InnerRouter, RouterSpec, group_spec};
 use vp_rule::{CompileEnv, geosite::GeoSiteDb};
 
-type StartRefresh = Box<dyn FnOnce(std::sync::Weak<RouterHandle>) -> tokio::task::JoinHandle<()> + Send>;
+type StartRefresh =
+    Box<dyn FnOnce(std::sync::Weak<RouterHandle>) -> tokio::task::JoinHandle<()> + Send>;
 
 type ProxySpec = (String, PathBuf, u64, Option<String>);
 type ProxyJobs = HashMap<String, (ProxySpec, tokio::task::AbortHandle)>;
@@ -218,7 +219,8 @@ impl TunDataPlane {
 
     /// 停用：标记不再重建，并中止当前正在跑的内层数据面任务。
     pub fn stop(&self) {
-        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let current = self.current.lock().unwrap().take();
         if let Some(h) = current {
             h.abort();
@@ -604,17 +606,34 @@ impl App {
         }
         let mut cfg = {
             let meta = self.config_meta.read().unwrap();
-            let meta = meta.as_ref().ok_or_else(|| Error::Config("Missing VPN config".into()))?;
+            let meta = meta
+                .as_ref()
+                .ok_or_else(|| Error::Config("Missing VPN config".into()))?;
             parse_config_for_fmt(&meta.text, meta.fmt)?
         };
-        let tun = cfg.tun.as_mut().ok_or_else(|| Error::Config("Missing TUN".into()))?;
+        let tun = cfg
+            .tun
+            .as_mut()
+            .ok_or_else(|| Error::Config("Missing TUN".into()))?;
         tun.enable = true;
         tun.fd = Some(fd);
         tun.auto_route = false;
         sync_tun_state(
-            &self.tun_runtime, &self.router, &self.stats, &self.conns, &self.dns_handle, &cfg,
-        ).await?;
-        if !self.tun_runtime.read().unwrap().as_ref().is_some_and(|rt| !rt.data_plane.is_finished()) {
+            &self.tun_runtime,
+            &self.router,
+            &self.stats,
+            &self.conns,
+            &self.dns_handle,
+            &cfg,
+        )
+        .await?;
+        if !self
+            .tun_runtime
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|rt| !rt.data_plane.is_finished())
+        {
             return Err(Error::Other("Android TUN data plane unavailable".into()));
         }
         *self.tun_status.write().unwrap() = TunStatus {
@@ -893,8 +912,13 @@ async fn commit_reload_locked(
     }
     let old_pool = target.dns_handle.snapshot().fake_ip;
     let new_app = Box::pin(App::assemble_cfg(
-        new_cfg.clone(), new_dir.clone(), false, None, old_pool.clone(),
-    )).await?;
+        new_cfg.clone(),
+        new_dir.clone(),
+        false,
+        None,
+        old_pool.clone(),
+    ))
+    .await?;
 
     sync_tun_state(
         target.tun_runtime,
@@ -985,7 +1009,12 @@ async fn commit_reload_locked(
         fmt: new_fmt,
         base_dir: new_dir,
     });
-    if let Some(app) = target.background_tasks.owner.get().and_then(|w| w.upgrade()) {
+    if let Some(app) = target
+        .background_tasks
+        .owner
+        .get()
+        .and_then(|w| w.upgrade())
+    {
         app.start_background_tasks();
     }
     Ok(restart_fields)
@@ -1017,7 +1046,8 @@ impl App {
                 errs.join("\n  - ")
             )));
         }
-        let app = Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None, None).await?;
+        let app =
+            Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None, None).await?;
         if start_listeners {
             app.start_background_tasks();
         }
@@ -1069,9 +1099,20 @@ impl App {
         RULE_COMPILE_MS.store(-2, Relaxed);
         CACHE_READ_US.store(0, Relaxed);
         CACHE_PARSE_US.store(0, Relaxed);
-        REMOTE_RULES.store(cfg.rule_providers.values().filter(|p| p.url.is_some()).count() as i64, Relaxed);
-        REMOTE_GEO.store([&cfg.geosite_url, &cfg.geoip_url, &cfg.asn_url]
-            .iter().filter(|url| url.is_some()).count() as i64, Relaxed);
+        REMOTE_RULES.store(
+            cfg.rule_providers
+                .values()
+                .filter(|p| p.url.is_some())
+                .count() as i64,
+            Relaxed,
+        );
+        REMOTE_GEO.store(
+            [&cfg.geosite_url, &cfg.geoip_url, &cfg.asn_url]
+                .iter()
+                .filter(|url| url.is_some())
+                .count() as i64,
+            Relaxed,
+        );
 
         if let Some(tuning) = &cfg.tuning {
             let rcv = tuning.so_rcvbuf.or(tuning.socket_buffer_size).unwrap_or(0);
@@ -1125,7 +1166,11 @@ impl App {
                 .unwrap_or("198.18.0.0/16");
             let next = vp_dns::FakeIpPool::new(range)
                 .ok_or_else(|| Error::Config("invalid fake-ip range".into()))?;
-            Some(prior_pool.filter(|old| old.same_range(&next)).unwrap_or_else(|| Arc::new(next)))
+            Some(
+                prior_pool
+                    .filter(|old| old.same_range(&next))
+                    .unwrap_or_else(|| Arc::new(next)),
+            )
         } else {
             None
         };
@@ -1135,9 +1180,10 @@ impl App {
 
         let background_tasks = BackgroundTasks::new();
         if start_listeners && let Some(ref pool) = global_fake_pool {
-            *background_tasks.persister.lock().unwrap() = Some(
-                vp_dns::FakeIpPersister::start((**pool).clone(), base_dir.join(".cache/fakeip.bin"))
-            );
+            *background_tasks.persister.lock().unwrap() = Some(vp_dns::FakeIpPersister::start(
+                (**pool).clone(),
+                base_dir.join(".cache/fakeip.bin"),
+            ));
         }
 
         // 解析静态 hosts 映射表
@@ -1167,7 +1213,8 @@ impl App {
                 )
                 .with_cache_enabled(cache_enabled);
                 // independent-cache=false 时所有 policy 子解析器与主解析器共用缓存表。
-                let shared_cache = (!cfg.dns.independent_cache()).then(|| base_resolver.cache_arc());
+                let shared_cache =
+                    (!cfg.dns.independent_cache()).then(|| base_resolver.cache_arc());
                 let policies = vp_dns::compile_nameserver_policy_with(
                     &cfg.dns.nameserver_policy,
                     geosite.as_ref(),
@@ -1364,9 +1411,17 @@ impl App {
                         let batch = collect_refreshes(first, &mut rx).await;
                         let Some(router) = weak.upgrade() else { break };
                         apply_provider_batch(
-                            batch, &providers_state, &router, &rules_spec, &sub_rules,
-                            &known, &geosite, &geoip, &asn,
-                        ).await;
+                            batch,
+                            &providers_state,
+                            &router,
+                            &rules_spec,
+                            &sub_rules,
+                            &known,
+                            &geosite,
+                            &geoip,
+                            &asn,
+                        )
+                        .await;
                     }
                 })
             });
@@ -1619,9 +1674,11 @@ impl App {
             // TUN 模式
             // Keep the full TUN DNS settings during preparation, but never
             // open a device on Android without a VpnService descriptor.
-            if let Some(tun_cfg) = cfg.tun.as_ref().filter(|tun| {
-                !cfg!(target_os = "android") || tun.fd.is_some()
-            }) {
+            if let Some(tun_cfg) = cfg
+                .tun
+                .as_ref()
+                .filter(|tun| !cfg!(target_os = "android") || tun.fd.is_some())
+            {
                 tun_st.enabled = tun_cfg.enable;
                 if tun_cfg.enable {
                     let ctx = InboundCtx {
@@ -1830,10 +1887,15 @@ impl App {
                         });
                     let spec = (url.clone(), cache_path.clone(), interval, filter.clone());
                     keep.insert(name.clone());
-                    if jobs.get(&name).is_some_and(|(old, h)| old == &spec && !h.is_finished()) {
+                    if jobs
+                        .get(&name)
+                        .is_some_and(|(old, h)| old == &spec && !h.is_finished())
+                    {
                         continue;
                     }
-                    if let Some((_, old)) = jobs.remove(&name) { old.abort(); }
+                    if let Some((_, old)) = jobs.remove(&name) {
+                        old.abort();
+                    }
                     let job_name = name.clone();
                     let app_weak = app_weak.clone();
 
@@ -1863,8 +1925,14 @@ impl App {
                                     }
                                     // A removed job waiting here is cancelled before it can publish.
                                     let _guard = app.background_tasks.reload.lock().await;
-                                    if !app.background_tasks.proxy_handles.lock().unwrap()
-                                        .get(&name).is_some_and(|(_, h)| h.id() == tokio::task::id()) {
+                                    if !app
+                                        .background_tasks
+                                        .proxy_handles
+                                        .lock()
+                                        .unwrap()
+                                        .get(&name)
+                                        .is_some_and(|(_, h)| h.id() == tokio::task::id())
+                                    {
                                         break;
                                     }
                                     let is_unchanged = tokio::fs::read_to_string(&cache_path)
@@ -1903,7 +1971,9 @@ impl App {
             }
         }
         jobs.retain(|name, (_, task)| {
-            if keep.contains(name) { return true; }
+            if keep.contains(name) {
+                return true;
+            }
             task.abort();
             false
         });
@@ -2628,30 +2698,50 @@ fn public_rule_cdn(url: &str) -> Option<String> {
     let raw = url.strip_prefix("https://raw.githubusercontent.com/")?;
     let mut parts = raw.splitn(3, '/');
     let (owner, repo, rest) = (parts.next()?, parts.next()?, parts.next()?);
-    let (branch, path) = rest.strip_prefix("refs/heads/").unwrap_or(rest).split_once('/')?;
+    let (branch, path) = rest
+        .strip_prefix("refs/heads/")
+        .unwrap_or(rest)
+        .split_once('/')?;
     let supported = match (owner, repo, branch) {
         ("SagerNet", "sing-geoip" | "sing-geosite", "rule-set") => path.ends_with(".srs"),
         ("Loyalsoldier", "clash-rules", "release") => path.ends_with(".txt"),
-        ("MetaCubeX", "meta-rules-dat", "meta") => path.starts_with("geo/")
-            && [".mrs", ".srs", ".yaml", ".list"].iter().any(|ext| path.ends_with(*ext)),
+        ("MetaCubeX", "meta-rules-dat", "meta") => {
+            path.starts_with("geo/")
+                && [".mrs", ".srs", ".yaml", ".list"]
+                    .iter()
+                    .any(|ext| path.ends_with(*ext))
+        }
         _ => false,
     };
-    if !supported || !path.split('/').all(|part| {
-        !matches!(part, "" | "." | "..") && part.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+    if !supported
+        || !path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
-    }) { return None; }
-    Some(format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"))
+    {
+        return None;
+    }
+    Some(format!(
+        "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
+    ))
 }
 
 type ParsedSource = (vp_rule::provider::RuleSet, Vec<u8>);
 
-fn fetch_rule_source(url: &str, ua: &str, behavior: vp_rule::provider::Behavior,
-    previous: Option<&ProviderEntry>)
-    -> std::result::Result<ParsedSource, String>
-{
+fn fetch_rule_source(
+    url: &str,
+    ua: &str,
+    behavior: vp_rule::provider::Behavior,
+    previous: Option<&ProviderEntry>,
+) -> std::result::Result<ParsedSource, String> {
     let parse = |bytes: Vec<u8>| {
-        if !bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b != b'<') {
+        if !bytes
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| *b != b'<')
+        {
             return Err("empty or HTML rule source".to_owned());
         }
         if let Some(old) = previous.filter(|entry| entry.bytes.as_slice() == bytes.as_slice()) {
@@ -2675,8 +2765,10 @@ fn public_mirror_and_cache_policy() {
     assert_eq!(rule_refresh_seconds(Some(0), true), 0);
     assert_eq!(rule_refresh_seconds(None, false), 0);
     let raw = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt";
-    assert_eq!(public_rule_cdn(raw).as_deref(),
-        Some("https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt"));
+    assert_eq!(
+        public_rule_cdn(raw).as_deref(),
+        Some("https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt")
+    );
     assert!(public_rule_cdn(&format!("{raw}?token=secret")).is_none());
     assert!(public_rule_cdn(&raw.replace("direct.txt", "../secret.txt")).is_none());
     assert!(public_rule_cdn(&raw.replace("Loyalsoldier", "private")).is_none());
@@ -2684,7 +2776,8 @@ fn public_mirror_and_cache_policy() {
 }
 
 fn is_source_cache(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str())
+    path.file_name()
+        .and_then(|n| n.to_str())
         .and_then(|n| n.strip_prefix("source-"))
         .and_then(|n| n.strip_suffix(".rules"))
         .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -2697,11 +2790,15 @@ fn read_rule_cache(
     path: &Path,
     behavior: vp_rule::provider::Behavior,
 ) -> Option<(vp_rule::provider::RuleSet, Vec<u8>)> {
-    if !is_source_cache(path) { return None; }
+    if !is_source_cache(path) {
+        return None;
+    }
     let start = std::time::Instant::now();
     let bytes = std::fs::read(path).ok()?;
     CACHE_READ_US.fetch_add(start.elapsed().as_micros() as i64, Relaxed);
-    if bytes.is_empty() { return None; }
+    if bytes.is_empty() {
+        return None;
+    }
     let start = std::time::Instant::now();
     // 缓存内容按严格口径校验：损坏/截断的缓存视为未命中，重新拉取而不是静默丢行
     let parsed = vp_rule::provider::RuleSet::parse(&bytes, behavior, None);
@@ -2790,8 +2887,16 @@ async fn collect_refreshes(
         if event.fetched.is_ok() || !batch.contains_key(&event.name) {
             batch.insert(event.name.clone(), event);
         }
-        if index == 15 || bytes >= 16 << 20 || batch.len() >= 8 || tokio::time::Instant::now() >= deadline { break; }
-        let Ok(Some(next)) = tokio::time::timeout_at(deadline, rx.recv()).await else { break };
+        if index == 15
+            || bytes >= 16 << 20
+            || batch.len() >= 8
+            || tokio::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        let Ok(Some(next)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
+            break;
+        };
         event = next;
     }
     batch.into_values().collect()
@@ -2804,7 +2909,9 @@ fn spawn_provider_fetchers(
 ) {
     for (name, p) in sources {
         let Some(ref url) = p.url else { continue };
-        let Some(entry) = loaded.read().unwrap().get(name).cloned() else { continue };
+        let Some(entry) = loaded.read().unwrap().get(name).cloned() else {
+            continue;
+        };
         if entry.interval == 0 {
             continue;
         }
@@ -2832,11 +2939,19 @@ fn spawn_provider_fetchers(
                 let u = url.clone();
                 let previous = loaded.read().unwrap().get(&name).cloned();
                 let res = tokio::task::spawn_blocking(move || {
-                    fetch_rule_source(&u, crate::consts::USER_AGENT_RULE_PROVIDER, behavior, previous.as_ref())
+                    fetch_rule_source(
+                        &u,
+                        crate::consts::USER_AGENT_RULE_PROVIDER,
+                        behavior,
+                        previous.as_ref(),
+                    )
                 })
                 .await;
                 let fetched = res.unwrap_or_else(|e| Err(format!("任务异常: {e}")));
-                slot.send(ProviderRefreshEvent { name: name.clone(), fetched });
+                slot.send(ProviderRefreshEvent {
+                    name: name.clone(),
+                    fetched,
+                });
             }
         });
     }
@@ -2989,16 +3104,9 @@ async fn apply_provider_batch(
         // 避免写盘失败的新规则先进了路由（磁盘/内存不一致）
         warn!("部分 rule-provider 缓存写入失败，按已落盘条目重新编译");
         let remaining = provider_map(&providers_state.read().unwrap());
-        let Some(rules) = compile_with_providers(
-            rules_spec,
-            sub_rules,
-            known,
-            geosite,
-            geoip,
-            asn,
-            remaining,
-        )
-        .await
+        let Some(rules) =
+            compile_with_providers(rules_spec, sub_rules, known, geosite, geoip, asn, remaining)
+                .await
         else {
             return;
         };
@@ -3060,7 +3168,8 @@ async fn load_providers(
         if p.url.is_some() {
             let path = cache_path.clone();
             let cached = tokio::task::spawn_blocking(move || read_rule_cache(&path, behavior))
-                .await.map_err(|err| Error::Config(format!("rule cache task: {err}")))?;
+                .await
+                .map_err(|err| Error::Config(format!("rule cache task: {err}")))?;
             if let Some((set, raw)) = cached {
                 RULE_CACHE_HITS.fetch_add(1, Relaxed);
                 return Ok((name.clone(), entry_for(set, raw)));
@@ -3085,7 +3194,8 @@ async fn load_providers(
                     }
                     let pending = cache_path.with_extension("rules.pending");
                     if std::fs::write(&pending, &t).is_err()
-                        || std::fs::rename(&pending, &cache_path).is_err() {
+                        || std::fs::rename(&pending, &cache_path).is_err()
+                    {
                         warn!("rule-provider {name:?} cache write failed");
                     }
                     (set, t)
@@ -3100,12 +3210,11 @@ async fn load_providers(
                         let raw = std::fs::read(&cache_path).map_err(|err| {
                             Error::Config(format!("rule-provider {name:?} 缓存读取失败: {err}"))
                         })?;
-                        let set = vp_rule::provider::RuleSet::parse(&raw, behavior, None)
-                            .map_err(|err| {
-                                Error::Config(format!(
-                                    "rule-provider {name:?} 缓存解析失败: {err}"
-                                ))
-                            })?;
+                        let set = vp_rule::provider::RuleSet::parse(&raw, behavior, None).map_err(
+                            |err| {
+                                Error::Config(format!("rule-provider {name:?} 缓存解析失败: {err}"))
+                            },
+                        )?;
                         (set, raw)
                     } else {
                         return Err(Error::Config(format!(
@@ -3121,8 +3230,10 @@ async fn load_providers(
                 let raw = std::fs::read(path).map_err(|err| err.to_string())?;
                 let set = vp_rule::provider::RuleSet::parse_lenient(&raw, behavior)?;
                 Ok::<_, String>((set, raw))
-            }).await.map_err(|err| Error::Config(format!("rule file task: {err}")))?
-              .map_err(|err| Error::Config(format!("rule-provider {name:?}: {err}")))?
+            })
+            .await
+            .map_err(|err| Error::Config(format!("rule file task: {err}")))?
+            .map_err(|err| Error::Config(format!("rule-provider {name:?}: {err}")))?
         };
 
         Ok::<_, Error>((name.clone(), entry_for(set, raw)))
@@ -3130,8 +3241,12 @@ async fn load_providers(
     // Bound memory and network concurrency. Never race writers to the same path.
     let mut paths = std::collections::HashSet::new();
     let independent = cfg.rule_providers.iter().all(|(name, p)| {
-        paths.insert(p.path.as_ref().map(|path| base_dir.join(path))
-            .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt"))))
+        paths.insert(
+            p.path
+                .as_ref()
+                .map(|path| base_dir.join(path))
+                .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt"))),
+        )
     });
     while let Some(first) = loads.next() {
         if independent {
@@ -3149,7 +3264,11 @@ async fn load_providers(
         let (name, value) = first.await?;
         out.insert(name, value);
     }
-    info!("rule-provider count={} elapsed={:?}", out.len(), started.elapsed());
+    info!(
+        "rule-provider count={} elapsed={:?}",
+        out.len(),
+        started.elapsed()
+    );
     Ok(out)
 }
 
@@ -3157,7 +3276,11 @@ fn fetch_remote_binary(url: &str, ua: &str) -> std::result::Result<Vec<u8>, Stri
     fetch_binary_with_timeout(url, ua, 30)
 }
 
-fn fetch_binary_with_timeout(url: &str, ua: &str, seconds: u64) -> std::result::Result<Vec<u8>, String> {
+fn fetch_binary_with_timeout(
+    url: &str,
+    ua: &str,
+    seconds: u64,
+) -> std::result::Result<Vec<u8>, String> {
     let resp = ureq::get(url)
         .timeout(std::time::Duration::from_secs(seconds))
         .set("User-Agent", ua)
@@ -3169,7 +3292,9 @@ fn fetch_binary_with_timeout(url: &str, ua: &str, seconds: u64) -> std::result::
         .take((128 << 20) + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{e}"))?;
-    if bytes.len() > 128 << 20 { return Err("remote binary too large".into()); }
+    if bytes.len() > 128 << 20 {
+        return Err("remote binary too large".into());
+    }
     Ok(bytes)
 }
 
@@ -3305,13 +3430,18 @@ async fn refresh_dedup_preserves_next_batch_and_last_success() {
     let event = |i: u8| ProviderRefreshEvent {
         name: "test".into(),
         fetched: if i % 2 == 0 {
-            Ok((RuleSet::parse_lenient(b"payload:\n  - example.com\n", Behavior::Domain).unwrap(), vec![i]))
+            Ok((
+                RuleSet::parse_lenient(b"payload:\n  - example.com\n", Behavior::Domain).unwrap(),
+                vec![i],
+            ))
         } else {
             Err("failed".into())
         },
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(20);
-    for i in 1..=16 { tx.try_send(event(i)).unwrap(); }
+    for i in 1..=16 {
+        tx.try_send(event(i)).unwrap();
+    }
     drop(tx);
     let batch = collect_refreshes(event(0), &mut rx).await;
     assert_eq!(batch.len(), 1);

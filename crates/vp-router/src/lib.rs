@@ -363,7 +363,9 @@ impl Router {
         };
         // A selector can point at another selector or an automatic group.
         for _ in 0..=self.groups.len() {
-            let Some(group) = self.groups.get(&name) else { return Some(name) };
+            let Some(group) = self.groups.get(&name) else {
+                return Some(name);
+            };
             name = group.selected_name().to_string();
         }
         None

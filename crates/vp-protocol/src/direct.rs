@@ -135,7 +135,8 @@ impl Outbound for DirectOutbound {
         Ok(Box::new(DirectPacket {
             sock: std::sync::Arc::new(sock),
             target,
-            recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
+            recv_buf: vp_common::get_udp_buf()
+                .ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
         }))
     }
 }

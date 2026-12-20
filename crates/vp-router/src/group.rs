@@ -297,12 +297,17 @@ impl Group {
         if self.ty != GroupType::UrlTest {
             return;
         }
-        let best = self.member_names.iter().enumerate().filter_map(|(i, name)| {
-            if matches!(name.as_ref(), "DIRECT" | "REJECT") {
-                return None;
-            }
-            delay(name).filter(|ms| *ms > 0).map(|ms| (ms, i))
-        }).min();
+        let best = self
+            .member_names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| {
+                if matches!(name.as_ref(), "DIRECT" | "REJECT") {
+                    return None;
+                }
+                delay(name).filter(|ms| *ms > 0).map(|ms| (ms, i))
+            })
+            .min();
         if let Some((_, index)) = best {
             self.selected.store(index, Ordering::Relaxed);
         }
@@ -599,7 +604,9 @@ pub const PROBE_WORKERS: usize = 32;
 
 fn probe_plan(host: &str, remaining: Duration) -> (Duration, Option<&'static str>) {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let matches = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'));
+    let matches = |domain: &str| {
+        host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+    };
     let fallback = if matches("gstatic.com") || matches("google.com") {
         "http://cp.cloudflare.com/generate_204"
     } else if matches("cloudflare.com") {
@@ -607,7 +614,13 @@ fn probe_plan(host: &str, remaining: Duration) -> (Duration, Option<&'static str
     } else {
         return (remaining, None);
     };
-    (remaining.mul_f64(0.7).max(Duration::from_millis(200)).min(remaining), Some(fallback))
+    (
+        remaining
+            .mul_f64(0.7)
+            .max(Duration::from_millis(200))
+            .min(remaining),
+        Some(fallback),
+    )
 }
 
 #[test]
@@ -638,10 +651,12 @@ pub async fn url_test_outbound_with_timeout(
     let sem = global_probe_semaphore().clone();
     let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
         Ok(Ok(p)) => Some(p),
-        _ => return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "probe: 并发名额等待超时",
-        ))),
+        _ => {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "probe: 并发名额等待超时",
+            )));
+        }
     };
 
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

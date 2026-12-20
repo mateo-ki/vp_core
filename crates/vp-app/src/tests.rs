@@ -706,11 +706,16 @@ rules:
     );
 
     // Removing a source must stop its old fetch loop as well as changing the router.
-    app.reload_with_text("mode: rule\nrules: [ 'MATCH,DIRECT' ]\n").await.unwrap();
+    app.reload_with_text("mode: rule\nrules: [ 'MATCH,DIRECT' ]\n")
+        .await
+        .unwrap();
     let count = call_count.load(std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
     assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), count);
-    assert_eq!(app.router.current().pick(&sess2).await.outbound.name(), "DIRECT");
+    assert_eq!(
+        app.router.current().pick(&sess2).await.outbound.name(),
+        "DIRECT"
+    );
 
     let _ = tokio::fs::remove_file(&cache_file).await;
 }
@@ -2024,17 +2029,25 @@ async fn tun_data_plane_stop_aborts_inner_handle() {
 #[cfg(unix)]
 #[tokio::test]
 async fn supervisor_exhausts_retries_without_repolling_finished_task() {
-    let app = App::start(CFG, Format::Yaml, &std::env::temp_dir(), false).await.unwrap();
+    let app = App::start(CFG, Format::Yaml, &std::env::temp_dir(), false)
+        .await
+        .unwrap();
     let ctx = InboundCtx {
         router: app.router.clone(),
         stats: app.stats.clone(),
         conns: app.conns.clone(),
     };
-    let cfg = vp_tun::TunConfig { fd: Some(-1), ..Default::default() };
+    let cfg = vp_tun::TunConfig {
+        fd: Some(-1),
+        ..Default::default()
+    };
     let tun = Arc::new(vp_tun::TunInbound::new(cfg, "tun"));
     let health = tun.health();
     let (task, _) = spawn_tun_supervisor(tun, ctx, health.clone(), tokio::spawn(async {}));
-    tokio::time::timeout(std::time::Duration::from_secs(12), task).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(12), task)
+        .await
+        .unwrap()
+        .unwrap();
     let state = health.lock().unwrap();
     assert!(!state.running);
     assert_eq!(state.failures, TUN_RESTART_LIMIT + 1);
@@ -2073,8 +2086,13 @@ async fn supervisor_recovers_after_failed_open_and_stops_cleanly() {
             }
         },
     );
-    let opened = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap();
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap();
     assert_eq!(opened, Some(2));
     slot.stop();
-    tokio::time::timeout(std::time::Duration::from_secs(1), task).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
 }

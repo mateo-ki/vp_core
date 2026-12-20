@@ -593,11 +593,7 @@ fn parse_juicity_udp_reply(buf: &[u8]) -> Result<Option<(DstAddr, Vec<u8>, usize
     if buf.len() < total {
         return Ok(None);
     }
-    Ok(Some((
-        src_addr,
-        buf[addr_len + 2..total].to_vec(),
-        total,
-    )))
+    Ok(Some((src_addr, buf[addr_len + 2..total].to_vec(), total)))
 }
 
 // ---------------------------------------------------------------------------

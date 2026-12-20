@@ -108,7 +108,8 @@ pub async fn socks5_udp_connect(
         _ctrl: ctrl,
         relay: Arc::new(relay),
         target,
-        recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
+        recv_buf: vp_common::get_udp_buf()
+            .ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
     })
 }
 
@@ -373,7 +374,8 @@ impl SsUdpConn {
             packet_id: Arc::new(AtomicU64::new(0)),
             recv_state: Mutex::new(()),
             target,
-            recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
+            recv_buf: vp_common::get_udp_buf()
+                .ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
         })
     }
 }

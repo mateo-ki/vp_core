@@ -942,7 +942,9 @@ impl Resolver {
                 // 同时后台静默刷新；刷新失败保留旧值，下次继续 SWR
                 // The background shortcut bypasses policy/filter routing and may call
                 // the OS resolver. Revalidate these entries through the full pipeline.
-                if !tun && self.policies.is_empty() && self.fallback_filter.is_none()
+                if !tun
+                    && self.policies.is_empty()
+                    && self.fallback_filter.is_none()
                     && age < ttl + STALE_WINDOW
                 {
                     if let Some(ips) = &e.ips {
@@ -1019,7 +1021,9 @@ impl Resolver {
                     }
                     None => {
                         self.cache_store_negative(key);
-                        if tun { return Err(Error::DnsCode(3)); }
+                        if tun {
+                            return Err(Error::DnsCode(3));
+                        }
                         return Err(Error::Dns(format!("域名 {domain} 不存在 (NXDOMAIN)")));
                     }
                 }
@@ -1085,7 +1089,9 @@ impl Resolver {
                             Arc::new(f.ips)
                         }
                         _ => {
-                            if tun { return Err(e); }
+                            if tun {
+                                return Err(e);
+                            }
                             // 主 DNS 与 fallback 均未查得有效 IP，平滑降级系统解析
                             if let Ok(sys_ips) = Self::system_lookup(domain).await {
                                 if !sys_ips.is_empty() {
@@ -1345,12 +1351,8 @@ impl Resolver {
         while let Some(res) = set.join_next().await {
             match res {
                 Ok((idx, Ok(r))) if !r.ips.is_empty() => merged.push((idx, r)),
-                Ok((_, Ok(r))) if r.nxdomain => {
-                    last_err = Some(Error::DnsCode(3))
-                }
-                Ok((_, Ok(_))) => {
-                    last_err = Some(Error::DnsCode(0))
-                }
+                Ok((_, Ok(r))) if r.nxdomain => last_err = Some(Error::DnsCode(3)),
+                Ok((_, Ok(_))) => last_err = Some(Error::DnsCode(0)),
                 Ok((_, Err(e))) => last_err = Some(e),
                 Err(e) => last_err = Some(Error::Dns(format!("DNS 任务失败: {e}"))),
             }
@@ -2157,7 +2159,11 @@ mod tests {
         assert!(!disabled.cache_enabled());
         disabled.cache_store(("example.com".into(), false), Arc::new(vec![]), 60);
         disabled.cache_store_negative(("nope.example".into(), false));
-        assert_eq!(disabled.cache_arc().lock().unwrap().map.len(), 0, "关闭后不得写缓存");
+        assert_eq!(
+            disabled.cache_arc().lock().unwrap().map.len(),
+            0,
+            "关闭后不得写缓存"
+        );
 
         let enabled = Resolver::new(vec![]);
         assert!(enabled.cache_enabled());
@@ -2174,8 +2180,7 @@ mod tests {
             "geosite:cn".to_string(),
             serde_yaml::Value::String("223.5.5.5".into()),
         );
-        let alone =
-            compile_nameserver_policy_with(&policy, None, None, true);
+        let alone = compile_nameserver_policy_with(&policy, None, None, true);
         assert_eq!(alone.len(), 1);
         assert!(
             !Arc::ptr_eq(&alone[0].resolver.cache_arc(), &enabled.cache_arc()),
@@ -2491,7 +2496,10 @@ mod tests {
             Some(filter),
         );
 
-        let tun = resolver.resolve_tun("tun.twitter.com", false).await.unwrap();
+        let tun = resolver
+            .resolve_tun("tun.twitter.com", false)
+            .await
+            .unwrap();
         assert_eq!(tun[0].to_string(), "1.1.1.1");
         // 命中 fallback-filter domain 的域名直接走 fallback
         let twitter_ips = resolver

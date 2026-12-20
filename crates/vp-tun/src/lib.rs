@@ -218,10 +218,8 @@ impl TunInbound {
         Ok(tokio::spawn(async move {
             // 数据面异常退出必须留下可观测的痕迹：只打一条 warn 再无人知晓，
             // 表现为"VPN 显示已连接但全部流量不通"。
-            let outcome = run_with_device(
-                cfg, tag, ctx, pool, resolver, filter, ipv6, dns_handle, dev,
-            )
-            .await;
+            let outcome =
+                run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dns_handle, dev).await;
             match outcome {
                 Ok(()) => health.lock().unwrap().mark_stopped(),
                 Err(e) => {
@@ -437,9 +435,11 @@ impl LiveDns {
                     cfg.fake_ip.is_some(),
                 )
             }
-            LiveDns::Fixed { resolver, filter, ipv6 } => {
-                (resolver.clone(), filter.clone(), *ipv6, startup_fake_ip)
-            }
+            LiveDns::Fixed {
+                resolver,
+                filter,
+                ipv6,
+            } => (resolver.clone(), filter.clone(), *ipv6, startup_fake_ip),
         }
     }
 }
@@ -473,10 +473,20 @@ where
     let window_bytes = tcp_cfg.read_buffer_size + tcp_cfg.max_unacked_bytes as usize;
     stack_cfg.with_tcp_config(tcp_cfg);
     let (tx, mut failure) = tokio::sync::oneshot::channel();
-    let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
+    let mut stack = IpStack::new(
+        stack_cfg,
+        WatchedTun {
+            dev,
+            failed: Some(tx),
+        },
+    );
     let live_dns = match dns_handle {
         Some(handle) => LiveDns::Handle(handle),
-        None => LiveDns::Fixed { resolver, filter, ipv6 },
+        None => LiveDns::Fixed {
+            resolver,
+            filter,
+            ipv6,
+        },
     };
 
     loop {
@@ -497,9 +507,11 @@ where
         tokio::spawn(async move {
             match stream {
                 IpStackStream::Tcp(tcp) => {
-                    let Some(_window) = vp_common::budget::try_acquire(
-                        vp_common::ResourceKind::Tcp, window_bytes,
-                    ) else { return };
+                    let Some(_window) =
+                        vp_common::budget::try_acquire(vp_common::ResourceKind::Tcp, window_bytes)
+                    else {
+                        return;
+                    };
                     let dst_ip = tcp.peer_addr().ip();
                     let dst_port = tcp.peer_addr().port();
                     // Fake-IP 关闭时不反查：池可能还被独立 DNS 或旧映射占用，
@@ -789,17 +801,26 @@ async fn dispatch_udp(
             match event {
                 Event::Up(Ok(0) | Err(_)) | Event::Down(Err(_)) => break,
                 Event::Up(Ok(n)) => {
-                    let pkt = UdpPacket { src: dst_addr, dst: dst_addr,
-                        data: bytes::Bytes::copy_from_slice(&up_buf[..n]) };
-                    if conn.send(&pkt).await.is_err() { break; }
-                    rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    let pkt = UdpPacket {
+                        src: dst_addr,
+                        dst: dst_addr,
+                        data: bytes::Bytes::copy_from_slice(&up_buf[..n]),
+                    };
+                    if conn.send(&pkt).await.is_err() {
+                        break;
+                    }
+                    rc.up
+                        .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     ctx.stats.add_up(n as u64);
                     prefer_up = false;
                 }
                 Event::Down(Ok(pkt)) => {
                     use tokio::io::AsyncWriteExt;
-                    if udp.write_all(&pkt.data).await.is_err() { break; }
-                    rc.down.fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if udp.write_all(&pkt.data).await.is_err() {
+                        break;
+                    }
+                    rc.down
+                        .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     ctx.stats.add_down(pkt.data.len() as u64);
                     prefer_up = true;
                 }
@@ -817,8 +838,8 @@ async fn dispatch_udp(
 }
 
 mod dns_gate;
-use dns_gate::{DnsGate, DNS_LIMIT, servfail};
-pub use dns_gate::{clear_dns_fail_cache, dns_metrics, set_dns_concurrency, DnsMetrics};
+use dns_gate::{DNS_LIMIT, DnsGate, servfail};
+pub use dns_gate::{DnsMetrics, clear_dns_fail_cache, dns_metrics, set_dns_concurrency};
 
 async fn handle_dns(
     udp: ipstack::IpStackUdpStream,
@@ -832,15 +853,21 @@ async fn handle_dns(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<dns_gate::Reply>(64);
     let writer_task = tokio::spawn(async move {
         while let Some(reply) = rx.recv().await {
-            if let Ok(Err(_)) = tokio::time::timeout_at(reply.deadline, writer.write_all(&reply.bytes)).await {
+            if let Ok(Err(_)) =
+                tokio::time::timeout_at(reply.deadline, writer.write_all(&reply.bytes)).await
+            {
                 break;
             }
         }
     });
     let mut buf = vec![0u8; 1500];
     while let Ok(n) = reader.read(&mut buf).await {
-        if n == 0 || tx.is_closed() { break; }
-        if n < 12 || vp_dns::wire::parse_query(&buf[..n]).is_none() { continue; }
+        if n == 0 || tx.is_closed() {
+            break;
+        }
+        if n < 12 || vp_dns::wire::parse_query(&buf[..n]).is_none() {
+            continue;
+        }
         // Bound queued and executing work before copying packets or spawning.
         let Some(ticket) = gate.admit() else { continue };
         let query = buf[..n].to_vec();
@@ -850,8 +877,13 @@ async fn handle_dns(
         let (resolver, filter, ipv6, live_fake_ip, pool) = match &live_dns {
             LiveDns::Handle(handle) => {
                 let snap = handle.snapshot();
-                (snap.resolver, snap.fake_ip_filter, snap.ipv6, snap.fake_ip.is_some(),
-                 snap.fake_ip.unwrap_or_else(|| pool.clone()))
+                (
+                    snap.resolver,
+                    snap.fake_ip_filter,
+                    snap.ipv6,
+                    snap.fake_ip.is_some(),
+                    snap.fake_ip.unwrap_or_else(|| pool.clone()),
+                )
             }
             LiveDns::Fixed { .. } => {
                 let (resolver, filter, ipv6, enabled) = live_dns.snapshot(fake_ip_enabled);
@@ -859,9 +891,19 @@ async fn handle_dns(
             }
         };
         tokio::spawn(async move {
-            let bytes = gate.answer_with_cache(&query, ticket.deadline, resolver.cache_enabled(),
-                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, live_fake_ip)).await;
-            let _ = tx.try_send(dns_gate::Reply { deadline: ticket.deadline, bytes, _ticket: ticket });
+            let bytes = gate
+                .answer_with_cache(
+                    &query,
+                    ticket.deadline,
+                    resolver.cache_enabled(),
+                    build_dns_reply(&query, &pool, &resolver, &filter, ipv6, live_fake_ip),
+                )
+                .await;
+            let _ = tx.try_send(dns_gate::Reply {
+                deadline: ticket.deadline,
+                bytes,
+                _ticket: ticket,
+            });
         });
     }
     drop(tx);
@@ -937,7 +979,8 @@ pub async fn build_dns_reply(
                         .await
                 {
                     let out = buf[..n].to_vec();
-                    if n < 12 || out[2] & 0x80 == 0
+                    if n < 12
+                        || out[2] & 0x80 == 0
                         || vp_dns::wire::parse_query(&out) != vp_dns::wire::parse_query(query)
                     {
                         return servfail(query);
@@ -960,7 +1003,9 @@ fn address_reply(query: &[u8], ips: &[IpAddr], v6: bool) -> Vec<u8> {
             IpAddr::V6(ip) if v6 => vp_dns::wire::build_aaaa_response(query, *ip),
             _ => continue,
         };
-        if response.len() + answer.len() - header > 512 { break; }
+        if response.len() + answer.len() - header > 512 {
+            break;
+        }
         response.extend_from_slice(&answer[header..]);
         count += 1;
     }
@@ -1162,14 +1207,19 @@ mod tests {
         h.lock().unwrap().mark_stopped();
         assert!(!h.lock().unwrap().running);
     }
-
 }
 
 #[tokio::test]
 async fn tun_eof_notifies_supervisor() {
     let (dev, peer) = tokio::io::duplex(32);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut stack = IpStack::new(IpStackConfig::default(), WatchedTun { dev, failed: Some(tx) });
+    let mut stack = IpStack::new(
+        IpStackConfig::default(),
+        WatchedTun {
+            dev,
+            failed: Some(tx),
+        },
+    );
     drop(peer);
     tokio::select! {
         reason = rx => assert_eq!(reason.unwrap(), "TUN EOF"),

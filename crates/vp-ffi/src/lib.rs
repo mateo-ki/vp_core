@@ -230,7 +230,8 @@ static CANCEL_START: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::ne
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_vpcore_VPCore_cancelStartup(
-    _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void,
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
 ) {
     if let Some(cancel) = CANCEL_START.lock().unwrap().take() {
         let _ = cancel.send(());
@@ -240,28 +241,40 @@ pub extern "system" fn Java_com_vpcore_VPCore_cancelStartup(
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_vpcore_VPCore_tunTerminated(
-    _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void,
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
 ) -> u8 {
     let guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(core) = guard.as_ref() else { return 1 };
-    let tun = core.app.tun_runtime.read().unwrap_or_else(|e| e.into_inner());
+    let tun = core
+        .app
+        .tun_runtime
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     u8::from(tun.as_ref().is_none_or(|rt| rt.data_plane.is_finished()))
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_vpcore_VPCore_attachTun(
-    _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void, fd: i32,
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    fd: i32,
 ) -> i32 {
     // Kotlin probes linkage before starting the router or acquiring a VPN.
-    if fd < 0 { return VP_ERR_INVALID_PARAM; }
+    if fd < 0 {
+        return VP_ERR_INVALID_PARAM;
+    }
     clear_last_error();
     let guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(instance) = guard.as_ref() else {
         set_last_error("VPN core not prepared");
         return VP_ERR_NOT_RUNNING;
     };
-    match instance.runtime.block_on(instance.app.attach_android_tun(fd)) {
+    match instance
+        .runtime
+        .block_on(instance.app.attach_android_tun(fd))
+    {
         Ok(()) => VP_OK,
         Err(error) => {
             set_last_error(format!("TUN attach failed: {error}"));

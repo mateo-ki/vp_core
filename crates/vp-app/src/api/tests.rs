@@ -532,7 +532,10 @@ rules: ['MATCH,DIRECT']
     let app = App::start(cfg, vp_config::Format::Yaml, &dir, true)
         .await
         .unwrap();
-    assert!(app.background_tasks.is_empty(), "没有 rule-provider 时不该有刷新任务");
+    assert!(
+        app.background_tasks.is_empty(),
+        "没有 rule-provider 时不该有刷新任务"
+    );
 
     // 加一个带 url 的 rule-provider（interval > 0 才会起定时任务）。
     // 起一个本地服务器，否则加载阶段就会因为拉不到内容而整体失败。
@@ -540,12 +543,16 @@ rules: ['MATCH,DIRECT']
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut client, _)) = listener.accept().await else { break };
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
                 let mut lines = BufReader::new(&mut client).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if line.is_empty() { break; }
+                    if line.is_empty() {
+                        break;
+                    }
                 }
                 let body = "payload:\n  - '+.example.com'\n";
                 let reply = format!(
@@ -603,7 +610,9 @@ async fn reload_keeps_proxy_provider_refresh_alive() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut client, _)) = listener.accept().await else { break };
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
                 let mut first = String::new();

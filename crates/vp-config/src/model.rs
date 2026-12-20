@@ -765,6 +765,18 @@ impl DnsConfig {
     pub fn is_ipv6(&self, global_ipv6: bool) -> bool {
         self.ipv6.unwrap_or(global_ipv6)
     }
+
+    /// Fake-IP 总开关：`enhanced-mode: fake-ip` 是权威配置；未写 enhanced-mode 时
+    /// 以是否给出 `fake-ip-range` 作为兼容判据。
+    ///
+    /// 不能拿 `tun.enable` 当前置条件 —— Android 的 TUN 恒为启用，用户关闭
+    /// Fake-IP 后内核仍会建池并返回虚拟 IP。
+    pub fn fake_ip_enabled(&self) -> bool {
+        match self.enhanced_mode.as_deref() {
+            Some(mode) => mode.eq_ignore_ascii_case("fake-ip"),
+            None => self.fake_ip_range.is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

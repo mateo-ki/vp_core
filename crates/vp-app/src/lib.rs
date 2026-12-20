@@ -173,6 +173,10 @@ async fn start_tun_runtime(
     if !tun_cfg.enable {
         return Err(Error::Config("tun.enable = false".into()));
     }
+    // Fake-IP 关闭时 TUN 数据面仍需要一个池对象占位（反查只读不写），
+    // 但这个池是空的、也不注册成全局池：全局池一旦存在，其它入站与独立 DNS
+    // 就可能又把虚拟 IP 发出去。
+    let fake_ip_enabled = cfg.dns.fake_ip_enabled();
     let pool_arc =
         match dns
             .fake_ip()
@@ -184,7 +188,9 @@ async fn start_tun_runtime(
                 let p = Arc::new(vp_dns::FakeIpPool::new(&tun_cfg.fake_ip_range).ok_or_else(
                     || Error::Config(format!("fake-ip 网段非法: {}", tun_cfg.fake_ip_range)),
                 )?);
-                vp_dns::set_global_fake_ip_pool(Some(p.clone()));
+                if fake_ip_enabled {
+                    vp_dns::set_global_fake_ip_pool(Some(p.clone()));
+                }
                 p
             }
         };
@@ -217,6 +223,7 @@ async fn start_tun_runtime(
             .map_err(|e| Error::Config(format!("tun 掩码非法: {e}")))?,
         mtu: tun_cfg.mtu,
         fake_ip_range: tun_cfg.fake_ip_range.clone(),
+        fake_ip_enabled,
         dns_hijack: true,
         fd: tun_cfg.fd,
         ring_capacity: tun_cfg.ring_capacity,
@@ -620,9 +627,9 @@ pub(crate) async fn commit_reload(
     };
 
     let new_dns_snap = new_app.dns_handle.snapshot();
-    if new_dns_snap.fake_ip.is_some() {
-        vp_dns::set_global_fake_ip_pool(new_dns_snap.fake_ip.clone());
-    }
+    // 热重载把 Fake-IP 关掉时，全局池必须一并清掉：否则其它入站仍会按全局池
+    // 把虚拟 IP 反查成域名，等于设置没生效。
+    vp_dns::set_global_fake_ip_pool(new_dns_snap.fake_ip.clone());
     target.dns_handle.swap(
         new_dns_snap.resolver.clone(),
         new_dns_snap.fake_ip.clone(),
@@ -770,11 +777,11 @@ impl App {
         }
         let t_geoip = t_start.elapsed();
 
-        // 全局统一 Fake-IP 池：供独立 dns.listen、TUN 数据面以及 redir/tproxy/mixed/socks5/udp 全入站共享反查
-        let global_fake_pool = if cfg.dns.enhanced_mode.as_deref() == Some("fake-ip")
-            || cfg.tun.as_ref().map(|t| t.enable).unwrap_or(false)
-            || cfg.dns.fake_ip_range.is_some()
-        {
+        // 全局统一 Fake-IP 池：供独立 dns.listen、TUN 数据面以及 redir/tproxy/mixed/socks5/udp 全入站共享反查。
+        // 是否建池只看 DNS 的 Fake-IP 开关，不能掺入 tun.enable ——
+        // Android 的 TUN 恒为启用，用户关闭 Fake-IP 后仍建池会让 TUN DNS 继续返回虚拟 IP。
+        let fake_ip_enabled = cfg.dns.fake_ip_enabled();
+        let global_fake_pool = if fake_ip_enabled {
             let range = cfg
                 .dns
                 .fake_ip_range

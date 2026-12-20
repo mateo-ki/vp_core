@@ -19,7 +19,7 @@ pub mod stream;
 pub mod tunnel;
 pub mod user;
 
-pub use conn_table::{ConnMeta, ConnSnapshot, ConnTable};
+pub use conn_table::{CancelToken, ConnMeta, ConnSnapshot, ConnTable};
 pub use gate::{InboundGate, KnockGate, RrlDecision, UdpRrlLimiter};
 pub use inbound::{Inbound, InboundCtx};
 pub use outbound::{ChainedOutbound, Outbound};

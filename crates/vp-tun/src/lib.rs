@@ -36,6 +36,11 @@ pub struct TunConfig {
     pub mtu: u16,
     /// fake-ip 池网段
     pub fake_ip_range: String,
+    /// Fake-IP 全局开关（订阅/客户端 `dns.enhanced-mode: fake-ip`）。
+    ///
+    /// Android 上 TUN 始终启用，但用户可以在 App 里关闭 Fake-IP；此时 DNS 应答
+    /// 必须返回真实解析结果，不能因为 TUN 存在就继续分配虚拟 IP。
+    pub fake_ip_enabled: bool,
     pub dns_hijack: bool,
     /// 移动端 (Android VpnService / iOS) 注入的文件描述符
     pub fd: Option<i32>,
@@ -50,6 +55,7 @@ impl Default for TunConfig {
             netmask: "255.255.0.0".parse().unwrap(),
             mtu: 1500,
             fake_ip_range: "198.18.0.0/16".into(),
+            fake_ip_enabled: true,
             dns_hijack: true,
             fd: None,
             ring_capacity: None,
@@ -306,12 +312,15 @@ where
         let resolver = resolver.clone();
         let filter = filter.clone();
         let dns_hijack = cfg.dns_hijack;
+        let fake_ip_enabled = cfg.fake_ip_enabled;
         tokio::spawn(async move {
             match stream {
                 IpStackStream::Tcp(tcp) => {
                     let dst_ip = tcp.peer_addr().ip();
                     let dst_port = tcp.peer_addr().port();
-                    let fake_domain = pool.reverse(dst_ip);
+                    // Fake-IP 关闭时不反查：池可能还被独立 DNS 或旧映射占用，
+                    // 但此刻用户的设置是"不要虚拟 IP"。
+                    let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
                     let dst = match &fake_domain {
                         Some(d) => vp_common::DstAddr::new(d.clone(), dst_port),
                         None => vp_common::DstAddr::ip(dst_ip, dst_port),
@@ -325,10 +334,10 @@ where
                     let dst_ip = udp.peer_addr().ip();
                     let dst_port = udp.peer_addr().port();
                     if dns_hijack && dst_port == 53 {
-                        handle_dns(udp, pool, resolver, filter, ipv6).await;
+                        handle_dns(udp, pool, resolver, filter, ipv6, fake_ip_enabled).await;
                         return;
                     }
-                    let fake_domain = pool.reverse(dst_ip);
+                    let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
                     let dst = match &fake_domain {
                         Some(d) => vp_common::DstAddr::new(d.clone(), dst_port),
                         None => vp_common::DstAddr::ip(dst_ip, dst_port),
@@ -564,9 +573,12 @@ async fn dispatch_udp(
         ctx.stats.add_up(n as u64);
     }
     let idle_timeout = std::time::Duration::from_secs(60);
+    let cancel = rc.cancel.clone();
     loop {
         tokio::select! {
             biased;
+            // 连接被关闭（kill / close_all / 网络切换）时立即退出，释放出站会话
+            _ = cancel.cancelled() => break,
             up = udp.read(&mut up_buf) => {
                 match up {
                     Ok(0) | Err(_) => break,
@@ -615,6 +627,7 @@ async fn handle_dns(
     resolver: Arc<Resolver>,
     filter: Arc<Vec<String>>,
     ipv6: bool,
+    fake_ip_enabled: bool,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut reader, mut writer) = tokio::io::split(udp);
@@ -640,7 +653,8 @@ async fn handle_dns(
         let filter = filter.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            let resp = build_dns_reply(&query, &pool, &resolver, &filter, ipv6).await;
+            let resp =
+                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled).await;
             let _ = tx.send(resp).await;
         });
     }
@@ -649,12 +663,15 @@ async fn handle_dns(
     let _ = writer_task.await;
 }
 
+/// `fake_ip_enabled` 是全局 Fake-IP 开关：关闭时一律走真实解析，
+/// 与独立 DNS 服务（`dns.enhanced-mode` 非 fake-ip）保持同一语义。
 pub async fn build_dns_reply(
     query: &[u8],
     pool: &Arc<FakeIpPool>,
     resolver: &Arc<Resolver>,
     filter: &[String],
     ipv6: bool,
+    fake_ip_enabled: bool,
 ) -> Vec<u8> {
     let Some((_id, name, qtype)) = vp_dns::wire::parse_query(query) else {
         return vp_dns::wire::build_empty_response(query);
@@ -665,12 +682,14 @@ pub async fn build_dns_reply(
     const SVCB: u16 = 64;
     const HTTPS: u16 = 65;
 
-    let fake_mode = !vp_dns::is_fake_ip_filtered(&name, filter);
+    let fake_mode = fake_ip_enabled && !vp_dns::is_fake_ip_filtered(&name, filter);
 
     if qtype == PTR {
-        if let Some(ip) = parse_ptr_name(&name) {
-            if let Some(domain) = pool.reverse(IpAddr::V4(ip)) {
-                return vp_dns::wire::build_ptr_response(query, &domain);
+        if fake_ip_enabled {
+            if let Some(ip) = parse_ptr_name(&name) {
+                if let Some(domain) = pool.reverse(IpAddr::V4(ip)) {
+                    return vp_dns::wire::build_ptr_response(query, &domain);
+                }
             }
         }
     } else if qtype == A && fake_mode {
@@ -735,30 +754,74 @@ mod tests {
         let resolver = Arc::new(Resolver::system());
         let filter: Vec<String> = Vec::new();
         let q = wire::build_query(0xabcd, "www.google.com", wire::QType::A);
-        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false).await;
+        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
         let msg = wire::parse_response(&reply).unwrap();
         assert_eq!(msg.id, 0xabcd);
         let ips = wire::extract_ips(&msg, wire::TYPE_A);
         assert_eq!(ips.len(), 1);
         assert!(pool.contains(ips[0].0), "应返回 fake-ip");
         // 稳定性
-        let reply2 = build_dns_reply(&q, &pool, &resolver, &filter, false).await;
+        let reply2 = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
         let ip2 = wire::extract_ips(&wire::parse_response(&reply2).unwrap(), wire::TYPE_A)[0].0;
         assert_eq!(ips[0].0, ip2);
 
         // AAAA → 空应答
         let q6 = wire::build_query(0x0002, "www.google.com", wire::QType::Aaaa);
-        let r6 = build_dns_reply(&q6, &pool, &resolver, &filter, false).await;
+        let r6 = build_dns_reply(&q6, &pool, &resolver, &filter, false, true).await;
         assert!(wire::extract_ips(&wire::parse_response(&r6).unwrap(), wire::TYPE_AAAA).is_empty());
 
         // HTTPS (Type 65) → 极速空应答（根除浏览器 3 秒卡顿）
         let q_https = wire::build_query(0x0065, "www.google.com", wire::QType::Https);
-        let r_https = build_dns_reply(&q_https, &pool, &resolver, &filter, false).await;
+        let r_https = build_dns_reply(&q_https, &pool, &resolver, &filter, false, true).await;
         let msg_https = wire::parse_response(&r_https).unwrap();
         assert_eq!(msg_https.id, 0x0065);
         assert!(
             msg_https.answers.is_empty(),
             "Fake-IP 域名 Type 65 应立即返回空应答"
+        );
+    }
+
+    /// 回归（#02）：Fake-IP 关闭后，TUN DNS 劫持不得再返回虚拟 IP。
+    /// 之前只要 TUN 在跑（Android 恒为启用），池还在就继续应答 198.18.x.x。
+    #[tokio::test]
+    async fn dns_hijack_respects_fake_ip_switch() {
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
+        // 无 UDP 上游、无系统解析 → 关闭 fake-ip 时只能返回空应答，
+        // 但绝不能是池里的虚拟 IP
+        let resolver = Arc::new(Resolver::new(vec![]));
+        let filter: Vec<String> = Vec::new();
+        let q = wire::build_query(0x1111, "switch.example", wire::QType::A);
+
+        let fake = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
+        let fake_ips = wire::extract_ips(&wire::parse_response(&fake).unwrap(), wire::TYPE_A);
+        assert_eq!(fake_ips.len(), 1, "开启时返回虚拟 IP");
+        assert!(pool.contains(fake_ips[0].0));
+
+        let real = build_dns_reply(&q, &pool, &resolver, &filter, false, false).await;
+        let real_ips = wire::extract_ips(&wire::parse_response(&real).unwrap(), wire::TYPE_A);
+        assert!(
+            real_ips.is_empty(),
+            "关闭 Fake-IP 后不得返回虚拟 IP: {real_ips:?}"
+        );
+
+        // PTR 同样尊重开关
+        let ip = pool.allocate("switch.example").unwrap();
+        let o = ip.octets();
+        let ptr = format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0]);
+        let mut qptr = wire::build_query(0x22, &ptr, wire::QType::A);
+        let len = qptr.len();
+        qptr[len - 4] = 0;
+        qptr[len - 3] = 12;
+        let on = build_dns_reply(&qptr, &pool, &resolver, &filter, false, true).await;
+        assert_eq!(
+            wire::parse_response(&on).unwrap().answers.len(),
+            1,
+            "开启时 PTR 可反查"
+        );
+        let off = build_dns_reply(&qptr, &pool, &resolver, &filter, false, false).await;
+        assert!(
+            wire::parse_response(&off).unwrap().answers.is_empty(),
+            "关闭后 PTR 不得反查出域名"
         );
     }
 
@@ -776,7 +839,7 @@ mod tests {
         let len = q.len();
         q[len - 4] = 0;
         q[len - 3] = 12;
-        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false).await;
+        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
         // rdata 末段: [len hi][len lo][labels...]
         let msg = wire::parse_response(&reply).unwrap();
         assert_eq!(msg.answers.len(), 1);

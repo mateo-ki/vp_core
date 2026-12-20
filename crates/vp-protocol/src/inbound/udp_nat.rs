@@ -323,11 +323,14 @@ impl UdpNat {
         // 判活，drop rx 会让会话在首次扫描即被误删，NAT 表失效后每个上行
         // 报文都重新建连（服务器主动推送的下行随之全部丢失）
         let rx_enabled = direct.is_none();
+        let cancel = rc.cancel.clone();
         tokio::spawn(async move {
             let mut rx = rx;
             loop {
                 tokio::select! {
                     biased;
+                    // 连接被关闭（kill / close_all / 网络切换）时立即退出并回收会话
+                    _ = cancel.cancelled() => break,
                     // 出站 → 客户端 (Full-Cone EIF 端点独立过滤，允许对端/任意对等点回包透传)
                     res = conn.recv() => {
                         match res {

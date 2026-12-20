@@ -17,7 +17,7 @@ use flate2::read::ZlibDecoder;
 pub use crate::consts::*;
 use crate::domain::DomainTrie;
 use crate::ipset::IpIntervalSetBuilder;
-use crate::mrs::dump_succinct_keys;
+use crate::mrs::checked_succinct_keys;
 use crate::provider::{DomainSet, ProviderPayload};
 
 /// 解析 sing-box SRS 二进制规则集
@@ -184,7 +184,7 @@ fn parse_srs_succinct_set(r: &mut CursorReader) -> Result<(Vec<String>, Vec<Stri
     let labels_count = r.read_uvarint()? as usize;
     let labels = r.read_bytes(labels_count)?;
 
-    let raw_keys = dump_succinct_keys(&leaves, &label_bitmap, labels);
+    let raw_keys = checked_succinct_keys(&leaves, &label_bitmap, labels)?;
     let mut exacts = Vec::new();
     let mut suffixes = Vec::new();
 

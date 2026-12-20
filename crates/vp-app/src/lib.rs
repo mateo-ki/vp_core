@@ -689,6 +689,16 @@ impl App {
         initial_meta: Option<ConfigMeta>,
     ) -> Result<Arc<App>> {
         let t_start = std::time::Instant::now();
+        RULE_LOAD_MS.store(-2, Relaxed);
+        RULE_CACHE_HITS.store(0, Relaxed);
+        RULE_FETCHES.store(0, Relaxed);
+        MIRROR_SOURCES.store(0, Relaxed);
+        RULE_COMPILE_MS.store(-2, Relaxed);
+        CACHE_READ_US.store(0, Relaxed);
+        CACHE_PARSE_US.store(0, Relaxed);
+        REMOTE_RULES.store(cfg.rule_providers.values().filter(|p| p.url.is_some()).count() as i64, Relaxed);
+        REMOTE_GEO.store([&cfg.geosite_url, &cfg.geoip_url, &cfg.asn_url]
+            .iter().filter(|url| url.is_some()).count() as i64, Relaxed);
 
         if let Some(tuning) = &cfg.tuning {
             let rcv = tuning.so_rcvbuf.or(tuning.socket_buffer_size).unwrap_or(0);
@@ -717,15 +727,16 @@ impl App {
             vp_transport::set_bind_interface_name(None);
         }
 
-        let geosite = load_geosite(&base_dir, cfg.geosite_url.as_deref()).await;
+        let (geosite, geoip, asn) = tokio::join!(
+            load_geosite(&base_dir, cfg.geosite_url.as_deref()),
+            load_geoip(&base_dir, cfg.geoip_url.as_deref()),
+            load_asn(&base_dir, cfg.asn_url.as_deref()),
+        );
         if start_listeners {
             if let Some(ref db) = geosite {
                 vp_dns::set_global_geosite_db(Some(Arc::new(db.clone())));
             }
         }
-        let t_geosite = t_start.elapsed();
-        let geoip = load_geoip(&base_dir, cfg.geoip_url.as_deref()).await;
-        let asn = load_asn(&base_dir, cfg.asn_url.as_deref()).await;
         let t_geoip = t_start.elapsed();
 
         // 全局统一 Fake-IP 池：供独立 dns.listen、TUN 数据面以及 redir/tproxy/mixed/socks5/udp 全入站共享反查
@@ -834,7 +845,13 @@ impl App {
         let outbound_names: Vec<String> = outbounds.keys().cloned().collect();
 
         // 规则
-        let providers = load_providers(&cfg, &base_dir).await?;
+        let rule_start = std::time::Instant::now();
+        RULE_LOAD_MS.store(-1, Relaxed);
+        let providers = load_providers(&cfg, &base_dir).await;
+        RULE_LOAD_MS.store(rule_start.elapsed().as_millis() as i64, Relaxed);
+        let providers = providers?;
+        let compile_start = std::time::Instant::now();
+        RULE_COMPILE_MS.store(-1, Relaxed);
         let known: std::collections::HashSet<String> = outbound_names
             .into_iter()
             .chain(cfg.proxy_groups.iter().map(|g| g.name.clone()))
@@ -853,11 +870,11 @@ impl App {
                 Error::Config(format!("规则编译失败:\n  - {}", errs.join("\n  - ")))
             })?
         };
+        RULE_COMPILE_MS.store(compile_start.elapsed().as_millis() as i64, Relaxed);
         let t_rules = t_start.elapsed();
-        tracing::debug!(
-            "assemble 阶段耗时: geosite={:?}, geoip={:?}, dns={:?}, rules={:?}",
-            t_geosite,
-            t_geoip - t_geosite,
+        tracing::info!(
+            "assemble 阶段耗时: geo={:?}, dns={:?}, rules={:?}",
+            t_geoip,
             t_dns - t_geoip,
             t_rules - t_dns
         );
@@ -940,7 +957,8 @@ impl App {
             let providers_state = Arc::new(RwLock::new(providers.clone()));
             for (name, p) in &cfg.rule_providers {
                 if let Some(ref url) = p.url {
-                    let interval = p.interval.unwrap_or(0);
+                    let cached_source = p.path.as_ref().is_some_and(|path| is_source_cache(Path::new(path)));
+                    let interval = rule_refresh_seconds(p.interval, cached_source);
                     if interval > 0 {
                         let name = name.clone();
                         let url = url.clone();
@@ -964,16 +982,23 @@ impl App {
                         let geoip = geoip.clone();
                         let asn = asn.clone();
 
+                        // Preserve the provider's own update interval across reconnects.
+                        let age = if cached_source {
+                            std::fs::metadata(&cache_path).and_then(|m| m.modified()).ok()
+                                .and_then(|m| m.elapsed().ok()).map(|age| age.as_secs()).unwrap_or(0)
+                        } else { 0 };
                         tokio::spawn(async move {
-                            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-                                interval.max(1),
-                            ));
-                            ticker.tick().await; // 消耗初次立即触发的 tick
+                            let delay = std::time::Duration::from_secs(interval.saturating_sub(age).max(1));
+                            let mut ticker = tokio::time::interval_at(
+                                tokio::time::Instant::now() + delay,
+                                std::time::Duration::from_secs(interval.max(1)),
+                            );
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             loop {
                                 ticker.tick().await;
                                 let u = url.clone();
                                 let fetch_res = tokio::task::spawn_blocking(move || {
-                                    fetch_remote_binary(&u, crate::consts::USER_AGENT_RULE_PROVIDER)
+                                    fetch_rule_source(&u, crate::consts::USER_AGENT_RULE_PROVIDER, behavior)
                                 })
                                 .await;
                                 match fetch_res {
@@ -986,6 +1011,11 @@ impl App {
                                                 .unwrap_or(false)
                                         };
                                         if is_same {
+                                            if cached_source {
+                                                if let Ok(file) = std::fs::File::options().write(true).open(&cache_path) {
+                                                    let _ = file.set_modified(std::time::SystemTime::now());
+                                                }
+                                            }
                                             continue;
                                         }
                                         if let Err(e) = vp_rule::provider::load_payload_bytes(
@@ -999,7 +1029,10 @@ impl App {
                                         if let Some(parent) = cache_path.parent() {
                                             let _ = tokio::fs::create_dir_all(parent).await;
                                         }
-                                        let _ = tokio::fs::write(&cache_path, &new_bytes).await;
+                                        let pending = cache_path.with_extension("rules.pending");
+                                        if tokio::fs::write(&pending, &new_bytes).await.is_ok() {
+                                            let _ = tokio::fs::rename(&pending, &cache_path).await;
+                                        }
                                         providers_state
                                             .write()
                                             .unwrap()
@@ -2215,12 +2248,132 @@ async fn load_proxy_providers(
     Ok((out_proxies, out_texts))
 }
 
+use std::sync::atomic::{AtomicI64 as RuleCounter, Ordering::Relaxed};
+static RULE_LOAD_MS: RuleCounter = RuleCounter::new(-2);
+static RULE_CACHE_HITS: RuleCounter = RuleCounter::new(0);
+static RULE_FETCHES: RuleCounter = RuleCounter::new(0);
+static MIRROR_SOURCES: RuleCounter = RuleCounter::new(0);
+static RULE_COMPILE_MS: RuleCounter = RuleCounter::new(-2);
+static CACHE_READ_US: RuleCounter = RuleCounter::new(0);
+static CACHE_PARSE_US: RuleCounter = RuleCounter::new(0);
+static REMOTE_RULES: RuleCounter = RuleCounter::new(-2);
+static REMOTE_GEO: RuleCounter = RuleCounter::new(-2);
+
+pub fn rule_startup_metric(index: i32) -> i64 {
+    match index {
+        0 => RULE_LOAD_MS.load(Relaxed),
+        1 => RULE_CACHE_HITS.load(Relaxed),
+        2 => RULE_FETCHES.load(Relaxed),
+        3 => MIRROR_SOURCES.load(Relaxed),
+        4 => RULE_COMPILE_MS.load(Relaxed),
+        5 => CACHE_READ_US.load(Relaxed) / 1000,
+        6 => CACHE_PARSE_US.load(Relaxed) / 1000,
+        7 => REMOTE_RULES.load(Relaxed),
+        8 => REMOTE_GEO.load(Relaxed),
+        _ => -2,
+    }
+}
+
+fn rule_refresh_seconds(configured: Option<u64>, managed: bool) -> u64 {
+    configured.unwrap_or(if managed { 24 * 60 * 60 } else { 0 })
+}
+
+// Only translate named public repositories. Never send arbitrary subscription
+// URLs, user info, query parameters, or encoded paths to a third party.
+fn public_rule_cdn(url: &str) -> Option<String> {
+    let raw = url.strip_prefix("https://raw.githubusercontent.com/")?;
+    let mut parts = raw.splitn(3, '/');
+    let (owner, repo, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    let (branch, path) = rest.strip_prefix("refs/heads/").unwrap_or(rest).split_once('/')?;
+    let supported = match (owner, repo, branch) {
+        ("SagerNet", "sing-geoip" | "sing-geosite", "rule-set") => path.ends_with(".srs"),
+        ("Loyalsoldier", "clash-rules", "release") => path.ends_with(".txt"),
+        ("MetaCubeX", "meta-rules-dat", "meta") => path.starts_with("geo/")
+            && [".mrs", ".srs", ".yaml", ".list"].iter().any(|ext| path.ends_with(*ext)),
+        _ => false,
+    };
+    if !supported || !path.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && part.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+        })
+    }) { return None; }
+    Some(format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"))
+}
+
+fn fetch_rule_source(url: &str, ua: &str, behavior: vp_rule::provider::Behavior)
+    -> std::result::Result<Vec<u8>, String>
+{
+    if let Some(cdn) = public_rule_cdn(url) {
+        if let Ok(bytes) = fetch_binary_with_timeout(&cdn, ua, 5) {
+            let first = bytes.iter().find(|byte| !byte.is_ascii_whitespace());
+            if first.is_some_and(|byte| *byte != b'<')
+                && vp_rule::provider::load_payload_bytes(&bytes, behavior, None).is_ok()
+            {
+                return Ok(bytes);
+            }
+        }
+    }
+    fetch_remote_binary(url, ua)
+}
+
+#[test]
+fn public_mirror_and_cache_policy() {
+    assert_eq!(rule_refresh_seconds(None, true), 86400);
+    assert_eq!(rule_refresh_seconds(Some(3600), true), 3600);
+    assert_eq!(rule_refresh_seconds(Some(0), true), 0);
+    assert_eq!(rule_refresh_seconds(None, false), 0);
+    let raw = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt";
+    assert_eq!(public_rule_cdn(raw).as_deref(),
+        Some("https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt"));
+    assert!(public_rule_cdn(&format!("{raw}?token=secret")).is_none());
+    assert!(public_rule_cdn(&raw.replace("direct.txt", "../secret.txt")).is_none());
+    assert!(public_rule_cdn(&raw.replace("Loyalsoldier", "private")).is_none());
+    assert!(public_rule_cdn(&raw.replace("githubusercontent.com", "example.com")).is_none());
+}
+
+fn is_source_cache(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("source-"))
+        .and_then(|n| n.strip_suffix(".rules"))
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn read_rule_cache(path: &Path, behavior: vp_rule::provider::Behavior) -> Option<Vec<u8>> {
+    if !is_source_cache(path) { return None; }
+    let start = std::time::Instant::now();
+    let bytes = std::fs::read(path).ok()?;
+    CACHE_READ_US.fetch_add(start.elapsed().as_micros() as i64, Relaxed);
+    if bytes.is_empty() { return None; }
+    let start = std::time::Instant::now();
+    let valid = vp_rule::provider::load_payload_bytes(&bytes, behavior, None).is_ok();
+    CACHE_PARSE_US.fetch_add(start.elapsed().as_micros() as i64, Relaxed);
+    if !valid { return None; }
+    Some(bytes)
+}
+
+#[test]
+fn startup_cache_requires_a_source_key_and_valid_rules() {
+    let dir = std::env::temp_dir().join(format!("vp-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("source-{}.rules", "a".repeat(64)));
+    let behavior = vp_rule::provider::Behavior::Domain;
+    let rules = b"payload:\n  - 'example.com'\n";
+    std::fs::write(&path, rules).unwrap();
+    assert_eq!(read_rule_cache(&path, behavior).unwrap().as_slice(), rules);
+    std::fs::write(&path, b"").unwrap();
+    assert!(read_rule_cache(&path, behavior).is_none());
+    assert!(!is_source_cache(&dir.join("old.rules")));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 async fn load_providers(
     cfg: &vp_config::Config,
     base_dir: &Path,
 ) -> Result<HashMap<String, (vp_rule::provider::Behavior, Vec<u8>)>> {
     let mut out = HashMap::new();
-    for (name, p) in &cfg.rule_providers {
+    let started = std::time::Instant::now();
+    let mut loads = cfg.rule_providers.iter().map(|(name, p)| async move {
         let behavior = p
             .behavior
             .as_deref()
@@ -2236,10 +2389,18 @@ async fn load_providers(
             .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt")));
 
         let bytes = if let Some(ref url) = p.url {
-            // 在线拉取尝试
+            if public_rule_cdn(url).is_some() {
+                MIRROR_SOURCES.fetch_add(1, Relaxed);
+            }
+            // Only app-managed paths are keyed by URL, name, behavior and format.
+            if let Some(bytes) = read_rule_cache(&cache_path, behavior) {
+                RULE_CACHE_HITS.fetch_add(1, Relaxed);
+                return Ok((name.clone(), (behavior, bytes)));
+            }
+            RULE_FETCHES.fetch_add(1, Relaxed);
             let u = url.clone();
             let res = tokio::task::spawn_blocking(move || {
-                fetch_remote_binary(&u, "vpcore/rule-provider")
+                fetch_rule_source(&u, "vpcore/rule-provider", behavior)
             })
             .await
             .map_err(|e| Error::Config(format!("拉取任务失败: {e}")))?;
@@ -2248,7 +2409,10 @@ async fn load_providers(
                     if let Some(parent) = cache_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    let _ = std::fs::write(&cache_path, &t);
+                    let pending = cache_path.with_extension("rules.pending");
+                    if std::fs::write(&pending, &t).is_ok() {
+                        let _ = std::fs::rename(&pending, &cache_path);
+                    }
                     info!("rule-provider {name:?} 在线拉取成功并已写入缓存");
                     t
                 }
@@ -2257,7 +2421,8 @@ async fn load_providers(
                         Ok(_) => "在线拉取内容格式校验未通过".to_string(),
                         Err(e) => e,
                     };
-                    if cache_path.exists() {
+                    // A keyed cache reaching this branch already failed validation.
+                    if !is_source_cache(&cache_path) && cache_path.exists() {
                         warn!(
                             "rule-provider {name:?} 在线拉取失败 ({err_msg})，降级使用本地缓存: {}",
                             cache_path.display()
@@ -2278,14 +2443,41 @@ async fn load_providers(
                 .map_err(|e| Error::Config(format!("rule-provider {name:?} 读取失败: {e}")))?
         };
 
-        out.insert(name.clone(), (behavior, bytes));
+        Ok::<_, Error>((name.clone(), (behavior, bytes)))
+    });
+    // Bound memory and network concurrency. Never race writers to the same path.
+    let mut paths = std::collections::HashSet::new();
+    let independent = cfg.rule_providers.iter().all(|(name, p)| {
+        paths.insert(p.path.as_ref().map(|path| base_dir.join(path))
+            .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt"))))
+    });
+    while let Some(first) = loads.next() {
+        if independent {
+            if let Some(second) = loads.next() {
+                if let Some(third) = loads.next() {
+                    let (a, b, c) = tokio::join!(first, second, third);
+                    out.extend([a?, b?, c?]);
+                    continue;
+                }
+                let (a, b) = tokio::join!(first, second);
+                out.extend([a?, b?]);
+                continue;
+            }
+        }
+        let (name, value) = first.await?;
+        out.insert(name, value);
     }
+    info!("rule-provider count={} elapsed={:?}", out.len(), started.elapsed());
     Ok(out)
 }
 
 fn fetch_remote_binary(url: &str, ua: &str) -> std::result::Result<Vec<u8>, String> {
+    fetch_binary_with_timeout(url, ua, 30)
+}
+
+fn fetch_binary_with_timeout(url: &str, ua: &str, seconds: u64) -> std::result::Result<Vec<u8>, String> {
     let resp = ureq::get(url)
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(seconds))
         .set("User-Agent", ua)
         .call()
         .map_err(|e| format!("{e}"))?;

@@ -509,11 +509,9 @@ impl PacketConn for JuicityPacketConn {
                 pkt.data.len()
             )));
         }
-        // juicity 服务端按每包的地址头路由，直接下发包目标
-        let dst = DstAddr {
-            host: Host::Ip(pkt.dst.ip()),
-            port: pkt.dst.port(),
-        };
+        // juicity 服务端按每包的地址头路由；会话目标是域名时下发域名，
+        // 否则 Fake-IP 会被当成真实目标发到远端。
+        let dst = vp_core::effective_udp_dst(&self.target, pkt);
         self.write_pkt(&dst, &pkt.data).await
     }
 

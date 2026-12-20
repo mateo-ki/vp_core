@@ -406,7 +406,7 @@ impl Outbound for Hysteria1Outbound {
         true
     }
 
-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
         let sess = self.get_or_connect_session().await?;
         let (mut send, mut recv) = sess
             .conn
@@ -439,6 +439,7 @@ impl Outbound for Hysteria1Outbound {
             rx,
             session_id,
             msg_id: AtomicU16::new(1),
+            target: dst.clone(),
         }))
     }
 
@@ -457,6 +458,8 @@ struct Hy1UdpConn {
     rx: mpsc::Receiver<UdpPacket>,
     session_id: u32,
     msg_id: AtomicU16,
+    /// 会话目标：域名目标时整条 UDP 关联都发往它，不能改用数据报里的 Fake-IP
+    target: DstAddr,
 }
 
 impl Drop for Hy1UdpConn {
@@ -473,12 +476,15 @@ impl Drop for Hy1UdpConn {
 impl PacketConn for Hy1UdpConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let msg_id = self.msg_id.fetch_add(1, Ordering::Relaxed).max(1);
-        let host = pkt.dst.ip().to_string();
+        // 目标地址统一由会话目标裁决：Fake-IP 场景下数据报里的 198.18.x.x 只在
+        // 本机有意义，原样发出去远端必然黑洞。域名直接交给服务端解析。
+        let dst = vp_core::effective_udp_dst(&self.target, pkt);
+        let host = dst.host.to_string();
         let mut msg = Vec::with_capacity(pkt.data.len() + host.len() + 16);
         msg.extend_from_slice(&self.session_id.to_be_bytes());
         msg.extend_from_slice(&(host.len() as u16).to_be_bytes());
         msg.extend_from_slice(host.as_bytes());
-        msg.extend_from_slice(&pkt.dst.port().to_be_bytes());
+        msg.extend_from_slice(&dst.port.to_be_bytes());
         msg.extend_from_slice(&msg_id.to_be_bytes());
         msg.push(0); // FragID
         msg.push(1); // FragCount

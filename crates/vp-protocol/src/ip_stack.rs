@@ -501,6 +501,8 @@ pub struct IpStackPacketConn {
     up_rx: mpsc::Receiver<UpMsg>,
     down_tx: mpsc::Sender<DownMsg>,
     local: SocketAddr,
+    /// 会话目标是域名时解析出的固定 IP（隧道内栈只能走 IP，不能塞 Fake-IP）
+    fixed_dst: Option<SocketAddr>,
 }
 
 impl IpStackPacketConn {
@@ -513,7 +515,14 @@ impl IpStackPacketConn {
             up_rx,
             down_tx,
             local,
+            fixed_dst: None,
         }
+    }
+
+    /// 指定本条 UDP 会话的唯一目标（域名目标已解析成 IP）
+    pub fn with_fixed_dst(mut self, fixed: Option<SocketAddr>) -> Self {
+        self.fixed_dst = fixed;
+        self
     }
 }
 
@@ -522,7 +531,7 @@ impl PacketConn for IpStackPacketConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         self.down_tx
             .send(DownMsg::Udp {
-                dst: pkt.dst,
+                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
                 data: pkt.data.to_vec(),
             })
             .await

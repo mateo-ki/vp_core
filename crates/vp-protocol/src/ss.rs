@@ -479,12 +479,13 @@ impl Outbound for SsOutbound {
         self.udp
     }
 
-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
         let conn = crate::udp_out::SsUdpConn::bind(
             &self.server,
             self.port,
             self.cipher.clone(),
             self.key.clone(),
+            dst.clone(),
         )
         .await?;
         Ok(Box::new(conn))

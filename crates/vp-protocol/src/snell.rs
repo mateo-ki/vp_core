@@ -812,6 +812,7 @@ impl Outbound for SnellOutbound {
         Ok(Box::new(SnellPacketConn {
             stream: tokio::sync::Mutex::new(stream),
             local_addr,
+            target: dst.clone(),
         }))
     }
 
@@ -827,13 +828,15 @@ impl Outbound for SnellOutbound {
 struct SnellPacketConn {
     stream: tokio::sync::Mutex<Box<dyn ProxyStream>>,
     local_addr: SocketAddr,
+    target: DstAddr,
 }
 
 #[async_trait]
 impl PacketConn for SnellPacketConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let mut msg = Vec::with_capacity(32 + pkt.data.len());
-        let dst = DstAddr::ip(pkt.dst.ip(), pkt.dst.port());
+        // 统一目标模型：会话目标为域名时下发域名，避免把 Fake-IP 发往远端
+        let dst = vp_core::effective_udp_dst(&self.target, pkt);
         encode_socks_addr(&dst, &mut msg);
         msg.extend_from_slice(&(pkt.data.len() as u16).to_be_bytes());
         msg.extend_from_slice(&pkt.data);

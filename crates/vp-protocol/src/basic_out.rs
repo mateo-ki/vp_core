@@ -165,12 +165,13 @@ impl Outbound for Socks5Outbound {
         self.udp
     }
 
-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
         let conn = crate::udp_out::socks5_udp_connect(
             &self.server,
             self.port,
             &self.username,
             &self.password,
+            dst.clone(),
         )
         .await?;
         Ok(Box::new(conn))

@@ -170,13 +170,22 @@ impl UdpNat {
             .or_else(|| vp_dns::reverse_fake_ip(pkt.dst.ip()))
             .or_else(|| {
                 if matches!(dst_port, 443 | 8443 | 2053 | 2083 | 2087 | 2096) {
-                    // QUIC SNI 嗅探结果短缓存：同目标后续数据报免除重复 HKDF+AES-GCM 解密
-                    if let Some(d) = vp_core::sniff::sniff_cache_get(pkt.dst.ip(), dst_port) {
+                    // QUIC SNI 嗅探：当前数据报能解密就自己拿，拿不到才用短缓存兜底。
+                    // 缓存按 UDP 独立存放，不会复用同端口 TCP 的结论。
+                    if let Some(d) = vp_core::sniff::sniff_quic_sni(&pkt.data) {
+                        vp_core::sniff::sniff_cache_put(
+                            vp_core::SniffProto::Udp,
+                            pkt.dst.ip(),
+                            dst_port,
+                            d.clone(),
+                        );
                         return Some(d);
                     }
-                    let d = vp_core::sniff::sniff_quic_sni(&pkt.data)?;
-                    vp_core::sniff::sniff_cache_put(pkt.dst.ip(), dst_port, d.clone());
-                    Some(d)
+                    vp_core::sniff::sniff_cache_get(
+                        vp_core::SniffProto::Udp,
+                        pkt.dst.ip(),
+                        dst_port,
+                    )
                 } else {
                     None
                 }

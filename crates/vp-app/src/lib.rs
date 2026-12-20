@@ -639,6 +639,8 @@ pub(crate) async fn commit_reload(
     vp_transport::set_global_node_resolver(new_dns_snap.resolver.clone(), new_dns_snap.ipv6);
     vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
     target.router.swap(new_app.router.current());
+    // 规则集/配置变了，之前嗅探缓存的域名可能已指向别的出站
+    vp_core::sniff::sniff_cache_clear();
 
     *target.restart_required_fields.write().unwrap() = restart_fields.clone();
     if !restart_fields.is_empty() {

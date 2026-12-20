@@ -481,15 +481,9 @@ impl Drop for TuicPacketConn {
 #[async_trait]
 impl PacketConn for TuicPacketConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
-        let dst_to_encode =
-            if pkt.dst.ip().is_loopback() || matches!(self.target.host, Host::Domain(_)) {
-                &self.target
-            } else {
-                &DstAddr {
-                    host: Host::Ip(pkt.dst.ip()),
-                    port: pkt.dst.port(),
-                }
-            };
+        // 统一目标模型：会话目标是域名时下发域名，占位地址时回落到会话目标。
+        let dst = crate::udp_target::effective_udp_dst(&self.target, pkt);
+        let dst_to_encode = &dst;
         let pkt_id = self.pkt.fetch_add(1, Ordering::Relaxed);
         if self.over_stream {
             for m in packet_frames(self.assoc, pkt_id, dst_to_encode, &pkt.data, usize::MAX) {

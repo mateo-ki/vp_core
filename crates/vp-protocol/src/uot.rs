@@ -519,20 +519,8 @@ impl<S: ProxyStream> StreamPacketConn<S> {
 impl<S: ProxyStream> PacketConn for StreamPacketConn<S> {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         // 目标是域名时帧里写域名，由远端解析：TUN + Fake-IP 下 pkt.dst 是 198.18.x.x 这类
-        // 只在本机有意义的地址，原样发给远端就是黑洞（同 hysteria2 的处理）。
-        // pkt.dst 为占位（未指定 / 回环）时也用会话目标；但会话目标本身就是回环时，
-        // 发往别的回环端口是真实的多目标（XUDP / packetaddr full-cone），不能替换
-        let use_target = match &self.target.host {
-            Host::Domain(_) => true,
-            Host::Ip(t) => {
-                pkt.dst.ip().is_unspecified() || (pkt.dst.ip().is_loopback() && !t.is_loopback())
-            }
-        };
-        let mut dst = if use_target {
-            self.target.clone()
-        } else {
-            DstAddr::ip(pkt.dst.ip(), pkt.dst.port())
-        };
+        // 只在本机有意义的地址，原样发给远端就是黑洞。统一目标模型见 `udp_target`。
+        let mut dst = crate::udp_target::effective_udp_dst(&self.target, pkt);
         // packetaddr 只能带 IP：域名目标先在本地解析
         if matches!(self.framing, PacketFraming::PacketAddr { .. })
             && matches!(dst.host, Host::Domain(_))

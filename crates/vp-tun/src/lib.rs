@@ -390,26 +390,24 @@ async fn dispatch_tcp(
         }
     }
 
-    // 协议嗅探优化：对常见 Web 端口纯 IP 目标窥探首包 SNI / HTTP Host
+    // 协议嗅探优化：对常见 Web 端口纯 IP 目标窥探首包 SNI / HTTP Host。
+    // 每次连接都自己嗅探：共享 IP 场景下复用别的连接嗅到的域名会分错流。
     if matches!(sess.dst.host, vp_common::Host::Ip(_))
         && vp_core::sniff::is_sniffable_port(sess.dst.port)
     {
-        // 嗅探结果短缓存：同目标短时重复建连（浏览器并发连）免重复 30ms 嗅探等待
         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
             unreachable!("外层 if 已保证 Ip 分支");
         };
-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
-            debug!("tun sniff: 缓存命中 {} -> {}", sess.dst, domain);
-            sess.dst.host = vp_common::Host::Domain(domain);
-        } else {
-            let (sniffed, peeked) =
-                vp_core::sniff_stream(client, std::time::Duration::from_millis(30)).await;
-            client = peeked;
-            if let Some(domain) = sniffed {
+        let (domain, from_cache, peeked) =
+            vp_core::sniff::sniff_tcp_stream_cached(client, dst_ip, sess.dst.port).await;
+        client = peeked;
+        if let Some(domain) = domain {
+            if from_cache {
+                debug!("tun sniff: 缓存兜底 {} -> {}", sess.dst, domain);
+            } else {
                 debug!("tun sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
-                vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
-                sess.dst.host = vp_common::Host::Domain(domain);
             }
+            sess.dst.host = vp_common::Host::Domain(domain);
         }
     }
 
@@ -479,30 +477,43 @@ async fn dispatch_udp(
     let mut up_buf = [0u8; 65535];
     let mut first_n: Option<usize> = None;
 
-    // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI
+    // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI。
+    // 与 TCP 一致：本次嗅探结果永远优先，缓存只在本次拿不到域名时兜底，
+    // 且缓存按 UDP 独立存放，不与同一端口上的 TCP 结论串用。
     if matches!(sess.dst.host, vp_common::Host::Ip(_))
         && matches!(sess.dst.port, 443 | 8443 | 2053 | 2083 | 2087 | 2096)
     {
-        // 嗅探结果短缓存：同目标短时重复建流免除重复的 HKDF+AES-GCM 首包解密
         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
             unreachable!("外层 if 已保证 Ip 分支");
         };
-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
-            debug!("tun quic sniff: 缓存命中 {} -> {}", sess.dst, domain);
-            sess.dst.host = vp_common::Host::Domain(domain);
-        } else if let Ok(Ok(n)) =
+        let mut domain = None;
+        if let Ok(Ok(n)) =
             tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(&mut up_buf)).await
         {
-            if n > 0 {
-                first_n = Some(n);
-                if let Some(domain) = vp_core::sniff::sniff_quic_sni(&up_buf[..n]) {
-                    debug!("tun quic sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
-                    vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
-                    sess.dst.host = vp_common::Host::Domain(domain);
-                }
-            } else {
+            if n == 0 {
                 return Ok(());
             }
+            first_n = Some(n);
+            domain = vp_core::sniff::sniff_quic_sni(&up_buf[..n]);
+            if let Some(d) = &domain {
+                debug!("tun quic sniff: 嗅探到真实域名 {} -> {}", sess.dst, d);
+                vp_core::sniff::sniff_cache_put(
+                    vp_core::SniffProto::Udp,
+                    dst_ip,
+                    sess.dst.port,
+                    d.clone(),
+                );
+            }
+        }
+        if domain.is_none() {
+            domain =
+                vp_core::sniff::sniff_cache_get(vp_core::SniffProto::Udp, dst_ip, sess.dst.port);
+            if let Some(d) = &domain {
+                debug!("tun quic sniff: 缓存兜底 {} -> {}", sess.dst, d);
+            }
+        }
+        if let Some(domain) = domain {
+            sess.dst.host = vp_common::Host::Domain(domain);
         }
     }
 

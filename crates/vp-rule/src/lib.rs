@@ -417,8 +417,8 @@ pub struct CompileEnv<'a> {
     pub geoip: &'a Option<geoip::GeoIpDb>,
     #[cfg(feature = "geoip")]
     pub asn: &'a Option<asn::AsnDb>,
-    /// rule provider：name → (behavior, 载荷字节数据或文本)
-    pub providers: &'a HashMap<String, (provider::Behavior, Vec<u8>)>,
+    /// rule provider：name → 已解析规则集（加载阶段解析一次，编译期只共享 Arc）
+    pub providers: &'a provider::ProviderMap,
     /// 子规则定义
     pub sub_rules: &'a HashMap<String, Vec<String>>,
 }
@@ -743,7 +743,7 @@ fn compile_classical_line(line: &str, env: &CompileEnv) -> Result<Option<(Matche
         return Err(format!("classical 规则集内不支持 {ty}"));
     }
     // 逻辑规则里嵌套的 RULE-SET 同样禁止：providers 置空，防止规则集互相引用无限递归
-    let no_providers = HashMap::new();
+    let no_providers = provider::ProviderMap::new();
     let env = &CompileEnv {
         providers: &no_providers,
         ..*env
@@ -917,16 +917,17 @@ fn parse_matcher(
             Ok(Matcher::Network(n))
         }
         "RULE-SET" => {
-            let (behavior, bytes) = env
+            let set = env
                 .providers
                 .get(payload)
-                .ok_or_else(|| format!("RULE-SET {payload:?} 未在 rule-providers 中定义"))?;
-            let loaded = provider::load_payload_bytes(bytes, *behavior, Some(env))
+                .ok_or_else(|| format!("RULE-SET {payload:?} 未在 rule-providers 中定义"))?
+                .materialize(env)
                 .map_err(|e| format!("RULE-SET {payload:?} 加载失败: {e}"))?;
-            Ok(match loaded {
-                provider::ProviderPayload::Domain(d) => Matcher::RuleSetDomain(Arc::from(d)),
-                provider::ProviderPayload::Ip(s) => Matcher::RuleSetIp(Arc::from(s)),
-                provider::ProviderPayload::Classical(c) => Matcher::RuleSetClassical(Arc::from(c)),
+            // 已解析对象直接共享：同一份规则集被多条 RULE-SET 引用也只解析过一次
+            Ok(match &*set.payload {
+                provider::ProviderPayload::Domain(d) => Matcher::RuleSetDomain(d.clone()),
+                provider::ProviderPayload::Ip(s) => Matcher::RuleSetIp(s.clone()),
+                provider::ProviderPayload::Classical(c) => Matcher::RuleSetClassical(c.clone()),
             })
         }
         "EXPR" | "CEL" => {
@@ -1098,7 +1099,7 @@ mod tests {
         static GEOIP: Option<geoip::GeoIpDb> = None;
         #[cfg(feature = "geoip")]
         static ASN: Option<asn::AsnDb> = None;
-        static PROVIDERS: std::sync::OnceLock<HashMap<String, (provider::Behavior, Vec<u8>)>> =
+        static PROVIDERS: std::sync::OnceLock<provider::ProviderMap> =
             std::sync::OnceLock::new();
         let sub = SUB.get_or_init(|| {
             let mut m = HashMap::new();
@@ -1112,7 +1113,7 @@ mod tests {
             geoip: &GEOIP,
             #[cfg(feature = "geoip")]
             asn: &ASN,
-            providers: PROVIDERS.get_or_init(HashMap::new),
+            providers: PROVIDERS.get_or_init(provider::ProviderMap::new),
             sub_rules: sub,
         }
     }
@@ -1506,13 +1507,15 @@ mod tests {
 
     #[test]
     fn rule_set_provider() {
-        let mut providers = HashMap::new();
+        let mut providers = provider::ProviderMap::new();
         providers.insert(
             "myset".to_string(),
-            (
+            provider::RuleSet::parse(
+                "+.gg.com\ndomain:only.com\n".as_bytes(),
                 provider::Behavior::Domain,
-                "+.gg.com\ndomain:only.com\n".as_bytes().to_vec(),
-            ),
+                None,
+            )
+            .unwrap(),
         );
         let env = CompileEnv {
             is_known_target: &|t| matches!(t, "DIRECT" | "PROXY"),
@@ -1572,17 +1575,19 @@ mod tests {
             "NOT,(())",
         ]
         .join("\n");
-        let mut providers = HashMap::new();
+        let mut providers = provider::ProviderMap::new();
         providers.insert(
             "cls".to_string(),
-            (provider::Behavior::Classical, classical.into_bytes()),
+            provider::RuleSet::parse_lenient(classical.as_bytes(), provider::Behavior::Classical)
+                .unwrap(),
         );
         providers.insert(
             "cls-ip".to_string(),
-            (
+            provider::RuleSet::parse_lenient(
+                "IP-CIDR,1.0.0.0/8\n".as_bytes(),
                 provider::Behavior::Classical,
-                "IP-CIDR,1.0.0.0/8\n".as_bytes().to_vec(),
-            ),
+            )
+            .unwrap(),
         );
         let env = CompileEnv {
             is_known_target: &|t| matches!(t, "DIRECT" | "PROXY"),

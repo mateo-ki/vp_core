@@ -15,6 +15,8 @@ use std::io::Read;
 use flate2::read::ZlibDecoder;
 
 pub use crate::consts::*;
+use std::sync::Arc;
+
 use crate::domain::DomainTrie;
 use crate::ipset::IpIntervalSetBuilder;
 use crate::mrs::checked_succinct_keys;
@@ -90,9 +92,9 @@ pub fn parse_srs(data: &[u8]) -> Result<ProviderPayload, String> {
 
     // 根据提取到的特征返回对应 Payload
     if has_ip && !has_domain {
-        Ok(ProviderPayload::Ip(Box::new(ip_builder.build())))
+        Ok(ProviderPayload::Ip(Arc::new(ip_builder.build())))
     } else {
-        Ok(ProviderPayload::Domain(Box::new(DomainSet {
+        Ok(ProviderPayload::Domain(Arc::new(DomainSet {
             trie,
             keywords,
         })))

@@ -715,9 +715,8 @@ mod tests {
     use std::collections::HashMap;
 
     fn empty_env<'a>(known: &'a (dyn Fn(&str) -> bool + Send + Sync)) -> CompileEnv<'a> {
-        static PROVIDERS: std::sync::LazyLock<
-            HashMap<String, (crate::provider::Behavior, Vec<u8>)>,
-        > = std::sync::LazyLock::new(HashMap::new);
+        static PROVIDERS: std::sync::LazyLock<crate::provider::ProviderMap> =
+            std::sync::LazyLock::new(crate::provider::ProviderMap::new);
         static SUB_RULES: std::sync::LazyLock<HashMap<String, Vec<String>>> =
             std::sync::LazyLock::new(HashMap::new);
         CompileEnv {

@@ -10,6 +10,8 @@
 //!   - Domain: Version 1 + leaves uint64 数组 + labelBitmap uint64 数组 + labels 字节序列 (Succinct Trie)
 //!   - IPCIDR: Version 1 + 范围总数 int64 + (16 字节 From, 16 字节 To) IP 范围数组
 
+use std::sync::Arc;
+
 use crate::domain::DomainTrie;
 use crate::ipset::IpIntervalSetBuilder;
 use crate::provider::{DomainSet, ProviderPayload};
@@ -100,7 +102,7 @@ pub fn parse_mrs(data: &[u8]) -> Result<ProviderPayload, String> {
             for s in suffixes {
                 trie.insert_suffix_all(&s);
             }
-            Ok(ProviderPayload::Domain(Box::new(DomainSet {
+            Ok(ProviderPayload::Domain(Arc::new(DomainSet {
                 trie,
                 keywords: Vec::new(),
             })))
@@ -108,7 +110,7 @@ pub fn parse_mrs(data: &[u8]) -> Result<ProviderPayload, String> {
         MrsBehavior::IpCidr => {
             let mut builder = IpIntervalSetBuilder::new();
             parse_ipcidr_set_bin(payload, &mut builder)?;
-            Ok(ProviderPayload::Ip(Box::new(builder.build())))
+            Ok(ProviderPayload::Ip(Arc::new(builder.build())))
         }
         MrsBehavior::Classical => {
             // 对齐 mihomo 官方：暂无 classical mrs，若有则报错提示

@@ -327,6 +327,37 @@ pub struct App {
 }
 
 impl App {
+    /// Attach only after the Android host has verified the local controller.
+    /// vp-tun duplicates the borrowed descriptor before returning.
+    pub async fn attach_android_tun(&self, fd: i32) -> Result<()> {
+        if fd < 0 || self.tun_runtime.read().unwrap().is_some() {
+            return Err(Error::Other("Invalid or duplicate Android TUN".into()));
+        }
+        let mut cfg = {
+            let meta = self.config_meta.read().unwrap();
+            let meta = meta.as_ref().ok_or_else(|| Error::Config("Missing VPN config".into()))?;
+            parse_config_for_fmt(&meta.text, meta.fmt)?
+        };
+        let tun = cfg.tun.as_mut().ok_or_else(|| Error::Config("Missing TUN".into()))?;
+        tun.enable = true;
+        tun.fd = Some(fd);
+        tun.auto_route = false;
+        sync_tun_state(
+            &self.tun_runtime, &self.router, &self.stats, &self.conns, &self.dns_handle, &cfg,
+        ).await?;
+        if !self.tun_runtime.read().unwrap().as_ref().is_some_and(|rt| !rt.data_plane.is_finished()) {
+            return Err(Error::Other("Android TUN data plane unavailable".into()));
+        }
+        *self.tun_status.write().unwrap() = TunStatus {
+            enabled: true,
+            running: true,
+            device: Some("VpnService".into()),
+            dns_hijack: true,
+            ..Default::default()
+        };
+        Ok(())
+    }
+
     /// 是否存在已在内核中激活生效的 iptables 端口重定向守卫
     pub fn has_port_redirects(&self) -> bool {
         let guards = self
@@ -1319,7 +1350,11 @@ impl App {
 
             let mut tun_st = TunStatus::default();
             // TUN 模式
-            if let Some(tun_cfg) = &cfg.tun {
+            // Keep the full TUN DNS settings during preparation, but never
+            // open a device on Android without a VpnService descriptor.
+            if let Some(tun_cfg) = cfg.tun.as_ref().filter(|tun| {
+                !cfg!(target_os = "android") || tun.fd.is_some()
+            }) {
                 tun_st.enabled = tun_cfg.enable;
                 if tun_cfg.enable {
                     let ctx = InboundCtx {

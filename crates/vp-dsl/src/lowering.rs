@@ -1354,6 +1354,10 @@ fn lower_group(
         .get("fallback")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
+    let default = map
+        .get("default")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
 
     Ok(GroupSpec {
         name,
@@ -1368,6 +1372,7 @@ fn lower_group(
         filter,
         exclude_filter,
         fallback,
+        default,
         disable_udp: false,
     })
 }

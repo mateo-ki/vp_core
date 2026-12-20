@@ -1842,6 +1842,12 @@ pub struct GroupCfg {
     /// 策略组全不可用或空节点时的兜底出站/节点
     #[serde(default)]
     pub fallback: Option<String>,
+    /// 启动时预选成员（select / url-test / fallback）。
+    ///
+    /// 客户端把用户上次选中的节点写进运行配置，内核启动即生效，
+    /// 不必等启动完成后再经控制器选一次节点。
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

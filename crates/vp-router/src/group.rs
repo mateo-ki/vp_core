@@ -52,6 +52,8 @@ pub struct GroupSpec {
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
     pub fallback: Option<String>,
+    /// 启动预选成员（配置里的 `default`）
+    pub default: Option<String>,
 }
 
 impl GroupSpec {
@@ -68,6 +70,7 @@ impl GroupSpec {
             filter: None,
             exclude_filter: None,
             fallback: None,
+            default: None,
         }
     }
 }
@@ -96,6 +99,7 @@ pub fn group_spec(g: &vp_config::GroupCfg) -> GroupSpec {
         filter: g.filter.clone(),
         exclude_filter: g.exclude_filter.clone(),
         fallback: g.fallback.clone(),
+        default: g.default.clone(),
     }
 }
 
@@ -127,14 +131,19 @@ impl Group {
     ) -> Arc<Self> {
         let member_names: Vec<Arc<str>> = members.iter().map(|m| m.name().into()).collect();
         let n = members.len();
+        let initial = spec
+            .default
+            .as_deref()
+            .and_then(|name| member_names.iter().position(|n| &**n == name))
+            .unwrap_or(0);
         Arc::new(Group {
             name: spec.name.into(),
             ty: spec.ty,
             members,
             member_names,
-            select_now: AtomicUsize::new(0),
+            select_now: AtomicUsize::new(initial),
             rr_counter: AtomicU32::new(0),
-            selected: AtomicUsize::new(0),
+            selected: AtomicUsize::new(initial),
             alive: Mutex::new(vec![false; n]),
             delay_ms: Mutex::new(vec![None; n]),
             test_url: spec
@@ -1355,6 +1364,7 @@ mod tests {
             filter: None,
             exclude_filter: None,
             fallback: Some("fb_node".into()),
+            default: None,
         };
         let g = Group::new(spec, vec![], Some(fb_outbound));
         assert_eq!(g.selected_name().as_ref(), "fb_node");

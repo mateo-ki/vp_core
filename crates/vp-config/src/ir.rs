@@ -318,6 +318,7 @@ impl From<VpIr> for Config {
                 filter: g.filter,
                 exclude_filter: g.exclude_filter,
                 fallback: g.fallback,
+                default: g.default,
                 disable_udp: Some(g.disable_udp),
             })
             .collect();
@@ -1092,6 +1093,7 @@ fn lower_group_cfg(g: GroupCfg) -> GroupSpec {
         filter: g.filter,
         exclude_filter: g.exclude_filter,
         fallback: g.fallback,
+        default: g.default,
         disable_udp: g.disable_udp.unwrap_or(false),
     }
 }

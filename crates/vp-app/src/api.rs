@@ -179,8 +179,14 @@ async fn serve(mut stream: tokio::net::TcpStream, st: &ApiState) -> Result<()> {
         }
     }
     let router = st.router.current();
-    let decoded_path = url_decode(&req.path);
-    let segs: Vec<&str> = decoded_path.trim_matches('/').split('/').collect();
+    // 先按原始路径分段，再逐段解码。否则组/节点名中的 %2F 会先被解成
+    // '/' 再参与 split，PUT /proxies/<name> 会多出路径段并直接 404。
+    let segments: Vec<String> = req.path
+        .trim_matches('/')
+        .split('/')
+        .map(url_decode)
+        .collect();
+    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
 
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["version"]) => {

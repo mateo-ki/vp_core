@@ -21,6 +21,9 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies: [DIRECT]
+  - name: "G/1"
+    type: select
+    proxies: [DIRECT]
 rules: ['MATCH,PROXY']
 "#
     );
@@ -116,6 +119,11 @@ rules: ['MATCH,PROXY']
     .await;
     assert_eq!(resp.0, 200);
     assert!(resp.1.contains("results"));
+
+    // 组名包含斜杠时，%2F 必须保持在单个路径段内
+    let resp = http_get(&ctl_addr, "/proxies/G%2F1", Some("s3cret")).await;
+    assert_eq!(resp.0, 200);
+    assert!(resp.1.contains("G/1"));
 
     // GET /configs 初始模式应为 rule
     let resp = http_get(&ctl_addr, "/configs", Some("s3cret")).await;

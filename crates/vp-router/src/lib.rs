@@ -147,10 +147,13 @@ impl Router {
             }
         }
 
-        // 全局模式缺省出站：第一个组，否则第一个非内置节点，否则 DIRECT
-        let global_outbound: Arc<dyn Outbound> = groups
-            .values()
-            .next()
+        // 全局模式缺省出站：优先 GLOBAL/PROXY，其次第一个 select 组。
+        // HashMap 的 values() 顺序随机，不能直接取第一个。
+        let global_outbound: Arc<dyn Outbound> = ["GLOBAL", "PROXY"]
+            .iter()
+            .find_map(|name| groups.get(*name))
+            .or_else(|| groups.values().find(|g| g.ty() == GroupType::Select))
+            .or_else(|| groups.values().next())
             .map(|g| g.clone() as Arc<dyn Outbound>)
             .or_else(|| {
                 resolved

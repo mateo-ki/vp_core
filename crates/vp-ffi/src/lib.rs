@@ -7,9 +7,10 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, reload, util::SubscriberInitExt};
 use vp_app::App;
 use vp_config::Format;
 
@@ -30,7 +31,7 @@ struct CoreInstance {
 
 static GLOBAL_CORE: Mutex<Option<CoreInstance>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-static INIT_LOGGER_ONCE: Once = Once::new();
+static LOGGER_FILTER: Mutex<Option<reload::Handle<EnvFilter, Registry>>> = Mutex::new(None);
 
 fn set_last_error(err: impl Into<String>) {
     let mut guard = LAST_ERROR.lock().unwrap();
@@ -84,7 +85,7 @@ pub unsafe extern "C" fn vp_notify_network_change() -> c_int {
     VP_OK
 }
 
-/// 初始化全局日志输出（支持 trace/debug/info/warn/error），多次调用幂等
+/// 初始化全局日志输出，后续调用更新日志过滤器。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
     let level_str = if log_level.is_null() {
@@ -96,12 +97,21 @@ pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
         }
     };
 
-    INIT_LOGGER_ONCE.call_once(|| {
-        use tracing_subscriber::EnvFilter;
-        let filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&level_str));
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-    });
+    let filter = EnvFilter::new(level_str);
+    let mut current = LOGGER_FILTER.lock().unwrap();
+    if let Some(handle) = current.as_ref() {
+        return if handle.reload(filter).is_ok() { VP_OK } else { VP_ERR_RUNTIME };
+    }
+
+    let (layer, handle) = reload::Layer::new(filter);
+    if tracing_subscriber::registry()
+        .with(layer)
+        .with(tracing_subscriber::fmt::layer())
+        .try_init()
+        .is_ok()
+    {
+        *current = Some(handle);
+    }
 
     VP_OK
 }

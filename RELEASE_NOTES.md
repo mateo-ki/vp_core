@@ -1,3 +1,21 @@
+# 🚀 VP_Core v1.7.12 发布说明 / Release Notes：运行时连接预算、TUN 自愈与 DoH-only 防泄露、配置热重载一致性
+
+> **"合并 PR #12 内核运行时加固：统一连接预算与 UDP 缓冲池复用、TUN 数据面健康恢复/DoH-only 非地址查询防泄露、规则集共享与并行加载提速，以及 DNS/FakeIP/日志热重载一致性与 Android 延迟挂载支持。"**
+
+### 🛡️ TUN 数据面自愈与 DNS 防泄露
+- **DoH-only TUN 非地址查询拦截防泄露（`vp-tun`, `vp-dns`）**：在 `tun.strict` / DoH-only 模式下对 SVCB/HTTPS（Type 65）等非地址 DNS 查询返回 `NOERROR` 空应答，避免回退穿透本地物理网卡或返回 `SERVFAIL` 导致双栈回退直连；
+- **TUN 数据面健康恢复与切网重建（`vp-tun`, `vp-app`）**：增强 TUN 会话健康监测与切网自动重建逻辑，同步完善实时流量记账、连接取消联动及 `fake_ip` 开关一致性；
+- **Android TUN 延迟挂载（`vp-app`, `vp-ffi`）**：新增 `attach_android_tun` 支持延迟挂载外部 `tun_fd`，并在挂载失败时清理回滚状态。
+
+### ⚡ 运行时预算、协议栈与规则性能提升
+- **统一连接预算与 UDP 缓冲池复用（`vp-runtime`, `vp-dns`）**：引入连接预算配额与动态缩容（`BudgetPermit::shrink_to` / `trim_udp_only`）、UDP 缓冲池复用及 DNS 公平调度；统一 UDP 目标模型并缓存域名嗅探结果；
+- **规则引擎与启动加速（`vp-rule`, `vp-app`）**：`mrs`/`srs` 域名 Trie 解析改用单遍索引并校验位图，规则集一次解析共享、`provider` 刷新原子批量替换，并行加载 Geo 数据并缓存规则源。
+
+### 🔄 热重载一致性、路由与可观测性
+- **配置热重载一致性（`vp-app`, `vp-bin`, `vp-dns`, `vp-router`）**：打通日志级别、DNS/FakeIP 与后台任务热重载，API 路径逐段 URL 解码，全局出站明确优先级与策略组 `default` 预选，URL 测速支持手动选择与批量回填。
+
+---
+
 # 🚀 VP_Core v1.7.11 发布说明 / Release Notes：MASQUE 测速与远端解析 + SS/SS2022 原生 UDP + Android 生命周期 + DNS 热重载
 
 > **"修复 MASQUE 公网节点测速与远端 DNS 解析、Shadowsocks/SS2022 原生 UDP 报文编解码、Brook 流结束/尾包刷出缺陷，同时补齐 Android VPN `socket protect` / `tun_fd` 生命周期闭环与配置热重载 `DNS/hosts` 原子生效及 `restart_required` 显式提示。"**

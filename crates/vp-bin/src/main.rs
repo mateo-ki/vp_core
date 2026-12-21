@@ -322,16 +322,22 @@ fn setup_panic_hook(with_tracing: bool) {
 
 fn init_logging(level: &str) {
     use std::io::IsTerminal;
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    let (layer, handle) = vp_app::logger::make_reload_layer(level);
     let ansi = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    tracing_subscriber::fmt()
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_env_filter(filter)
         .with_timer(LocalTimer)
         .with_target(false)
-        .with_ansi(ansi)
-        .init();
+        .with_ansi(ansi);
+    if tracing_subscriber::registry()
+        .with(layer)
+        .with(fmt_layer)
+        .try_init()
+        .is_ok()
+    {
+        vp_app::logger::register_handle(handle);
+    }
     // 切换为 tracing 记录 panic，保持 Broken pipe 防御与 catch_unwind 隔离
     setup_panic_hook(true);
 }

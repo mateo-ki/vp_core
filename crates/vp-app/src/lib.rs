@@ -634,6 +634,9 @@ impl App {
             .as_ref()
             .is_some_and(|rt| !rt.data_plane.is_finished())
         {
+            if let Some(rt) = self.tun_runtime.write().unwrap().take() {
+                rt.shutdown();
+            }
             return Err(Error::Other("Android TUN data plane unavailable".into()));
         }
         *self.tun_status.write().unwrap() = TunStatus {

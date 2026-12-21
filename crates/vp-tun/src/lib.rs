@@ -969,24 +969,27 @@ pub async fn build_dns_reply(
         };
     }
 
-    // Preserve the raw wire response for non-address record types.
-    if let Some(up) = resolver.first_udp_server() {
-        if let Ok(fwd) = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap()) {
-            if fwd.connect(up).await.is_ok() && fwd.send(query).await.is_ok() {
-                let mut buf = vec![0u8; 1500];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout(std::time::Duration::from_millis(1500), fwd.recv(&mut buf))
-                        .await
+    // Preserve the raw wire response for non-address record types when a UDP upstream exists.
+    // DoH-only configs have no UDP upstream: reply with NOERROR empty rather than SERVFAIL
+    // so browsers and stub resolvers do not stall or fall back on Type 65 HTTPS queries.
+    let Some(up) = resolver.first_udp_server() else {
+        return vp_dns::wire::build_empty_response(query);
+    };
+    if let Ok(fwd) = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap()) {
+        if fwd.connect(up).await.is_ok() && fwd.send(query).await.is_ok() {
+            let mut buf = vec![0u8; 1500];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), fwd.recv(&mut buf))
+                    .await
+            {
+                let out = buf[..n].to_vec();
+                if n < 12
+                    || out[2] & 0x80 == 0
+                    || vp_dns::wire::parse_query(&out) != vp_dns::wire::parse_query(query)
                 {
-                    let out = buf[..n].to_vec();
-                    if n < 12
-                        || out[2] & 0x80 == 0
-                        || vp_dns::wire::parse_query(&out) != vp_dns::wire::parse_query(query)
-                    {
-                        return servfail(query);
-                    }
-                    return out;
+                    return servfail(query);
                 }
+                return out;
             }
         }
     }

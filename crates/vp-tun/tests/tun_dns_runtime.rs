@@ -71,3 +71,18 @@ async fn repeated_tun_a_queries_with_cache_enabled() {
     assert_eq!(count.load(Ordering::Relaxed), 4);
     server.abort();
 }
+
+#[tokio::test]
+async fn doh_only_non_address_query_returns_empty_noerror_not_servfail() {
+    let r = Arc::new(Resolver::new(vec!["https://doh.pub/dns-query".into()]));
+    assert!(r.first_udp_server().is_none());
+    let p = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
+    let q_https = wire::build_query(0x6565, "example.com", wire::QType::Https);
+    let reply = vp_tun::build_dns_reply(&q_https, &p, &r, &[], false, false).await;
+    let msg = wire::parse_response(&reply).expect("valid dns response");
+    assert_eq!(
+        msg.rcode, 0,
+        "纯 DoH 下关闭 Fake-IP 的 Type 65 应返回 NOERROR 空应答而非 SERVFAIL"
+    );
+    assert!(msg.answers.is_empty());
+}

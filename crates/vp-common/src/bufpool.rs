@@ -185,6 +185,14 @@ pub(crate) fn trim_udp_pool() {
     udp_pool().lock().unwrap().clear();
 }
 
+/// 仅释放闲置 UDP 缓冲以腾出预算额度；返回实际回收的块数。
+pub(crate) fn trim_udp_only() -> usize {
+    let mut guard = udp_pool().lock().unwrap();
+    let count = guard.len();
+    guard.clear();
+    count
+}
+
 pub fn get_udp_buf() -> Option<UdpRecvBuf> {
     let pooled = udp_pool().lock().unwrap().pop();
     let hit = pooled.is_some();

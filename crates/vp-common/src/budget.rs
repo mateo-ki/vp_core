@@ -78,39 +78,50 @@ pub fn configure_share(kind: Kind, bytes: usize) {
 /// 申请 `bytes` 字节额度。返回 None = 超预算（调用方决定拒绝请求还是降级）。
 pub fn try_acquire(kind: Kind, bytes: usize) -> Option<BudgetPermit> {
     let i = inner();
-    // Serialize cross-category admission. Dropping a permit only releases capacity.
-    let _lock = i.lock.lock().unwrap();
-    let share = i.share[kind.index()].load(Ordering::Relaxed);
-    let total = total();
-    let current = snapshot();
-    let new_total = current.used_bytes.checked_add(bytes);
-    let reserve = i.share[Kind::Dns.index()]
-        .load(Ordering::Relaxed)
-        .min(total);
-    if new_total.is_none()
-        || (share != 0 && bytes > share.saturating_sub(active(kind)))
-        || (total != 0
-            && (bytes > total.saturating_sub(current.used_bytes)
-                || (kind != Kind::Dns
-                    && bytes
-                        > (total - reserve).saturating_sub(current.tcp_bytes + current.udp_bytes))))
-    {
+    for attempt in 0..2 {
+        // Serialize cross-category admission. Dropping a permit only releases capacity.
+        let lock = i.lock.lock().unwrap();
+        let share = i.share[kind.index()].load(Ordering::Relaxed);
+        let total = total();
+        let current = snapshot();
+        let new_total = current.used_bytes.checked_add(bytes);
+        let reserve = i.share[Kind::Dns.index()]
+            .load(Ordering::Relaxed)
+            .min(total);
+        let over_budget = new_total.is_none()
+            || (share != 0 && bytes > share.saturating_sub(active(kind)))
+            || (total != 0
+                && (bytes > total.saturating_sub(current.used_bytes)
+                    || (kind != Kind::Dns
+                        && bytes
+                            > (total - reserve)
+                                .saturating_sub(current.tcp_bytes + current.udp_bytes))));
+        if !over_budget {
+            let used_total = new_total.unwrap();
+            i.used[kind.index()].fetch_add(bytes, Ordering::Relaxed);
+            let mut peak = i.peak.load(Ordering::Relaxed);
+            while used_total > peak {
+                match i.peak.compare_exchange_weak(
+                    peak,
+                    used_total,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => peak = cur,
+                }
+            }
+            return Some(BudgetPermit { kind, bytes });
+        }
+        drop(lock);
+        // 闲置 UDP 缓冲池仍持有着 BudgetPermit；超限拒前先释放闲置 UDP 块再重试一次，避免误杀 TCP/DNS。
+        if attempt == 0 && crate::bufpool::trim_udp_only() > 0 {
+            continue;
+        }
         i.rejected.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let used_total = new_total.unwrap();
-    i.used[kind.index()].fetch_add(bytes, Ordering::Relaxed);
-    let mut peak = i.peak.load(Ordering::Relaxed);
-    while used_total > peak {
-        match i
-            .peak
-            .compare_exchange_weak(peak, used_total, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => break,
-            Err(cur) => peak = cur,
-        }
-    }
-    Some(BudgetPermit { kind, bytes })
+    None
 }
 
 /// 某类别当前占用（字节）
@@ -162,6 +173,14 @@ impl BudgetPermit {
     }
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+    /// 原地缩容额度：直接归还差额，避免高压下先增后减导致缩容失败或误计拒绝。
+    pub fn shrink_to(&mut self, next: usize) {
+        if next < self.bytes {
+            let diff = self.bytes - next;
+            inner().used[self.kind.index()].fetch_sub(diff, Ordering::AcqRel);
+            self.bytes = next;
+        }
     }
 }
 
@@ -233,7 +252,10 @@ impl RelayBuffer {
         } else {
             self.sizes[2]
         };
-        if next != len
+        if next < len {
+            self.data = vec![0; next].into_boxed_slice();
+            self._permit.shrink_to(next);
+        } else if next > len
             && let Some(permit) = try_acquire(Kind::Tcp, next)
         {
             self.data = vec![0; next].into_boxed_slice();
@@ -346,6 +368,42 @@ mod tests {
         );
         drop(p);
         assert!(try_acquire(Kind::Dns, 400).is_some());
+        reset_for_test();
+    }
+
+    #[test]
+    fn relay_buffer_shrinks_under_full_budget_without_rejections() {
+        let _g = test_guard();
+        reset_for_test();
+        let mut buf = RelayBuffer::new(false).unwrap();
+        for _ in 0..8 {
+            buf.observe(buf.data.len());
+        }
+        assert_eq!(buf.data.len(), TCP_BULK.0);
+        // 把总预算卡死在当前刚好满额：触发 tight 缩容时绝不能因为余量不足而失败或误计 rejected
+        configure(snapshot().used_bytes);
+        buf.last -= std::time::Duration::from_secs(3);
+        buf.observe(1);
+        assert_eq!(buf.data.len(), TCP_COMPACT.0);
+        assert_eq!(snapshot().used_bytes, TCP_COMPACT.0);
+        assert_eq!(snapshot().rejected, 0);
+        drop(buf);
+        reset_for_test();
+    }
+
+    #[test]
+    fn idle_udp_pool_is_trimmed_when_tcp_hits_budget() {
+        let _g = test_guard();
+        reset_for_test();
+        let cap = crate::bufpool::UDP_BUF_SIZE + 8192;
+        configure(cap);
+        {
+            let _udp = crate::get_udp_buf().unwrap();
+        }
+        // 空闲 UDP 块留在池内占用了 UDP_BUF_SIZE；此时申请大 TCP 块必须自动先清 UDP 池
+        let tcp = try_acquire(Kind::Tcp, cap).expect("清空闲置 UDP 池后应放出完整预算");
+        assert_eq!(snapshot().rejected, 0);
+        drop(tcp);
         reset_for_test();
     }
 }

@@ -2334,7 +2334,9 @@ impl Outbound for OpenVpnOutbound {
         Err(Error::Proto("openvpn 连接重试耗尽"))
     }
 
-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+        // 隧道内栈只认 IP：会话目标是域名时先解析，别把 Fake-IP 塞进隧道
+        let fixed = crate::udp_target::ip_only_session_target(dst).await?;
         let core = self.get_or_connect().await?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<
             Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)>,
@@ -2351,6 +2353,7 @@ impl Outbound for OpenVpnOutbound {
             up_rx,
             down_tx,
             local: SocketAddr::new(std::net::IpAddr::V4(core.local_v4), 0),
+            fixed_dst: fixed,
         }))
     }
 
@@ -2389,6 +2392,8 @@ pub struct OvpnUdpConn {
     down_tx: mpsc::Sender<DownMsg>,
     /// 隧道内本机地址（回包 UdpPacket.dst 填充）
     local: SocketAddr,
+    /// 会话目标是域名时的已解析地址（栈内只能走 IP）
+    fixed_dst: Option<SocketAddr>,
 }
 
 #[async_trait::async_trait]
@@ -2396,7 +2401,7 @@ impl PacketConn for OvpnUdpConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         self.down_tx
             .send(DownMsg::Udp {
-                dst: pkt.dst,
+                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
                 data: pkt.data.to_vec(),
             })
             .await

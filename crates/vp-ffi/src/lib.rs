@@ -7,7 +7,7 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vp_app::App;
@@ -30,7 +30,6 @@ struct CoreInstance {
 
 static GLOBAL_CORE: Mutex<Option<CoreInstance>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-static INIT_LOGGER_ONCE: Once = Once::new();
 
 fn set_last_error(err: impl Into<String>) {
     let mut guard = LAST_ERROR.lock().unwrap();
@@ -80,11 +79,14 @@ pub unsafe extern "C" fn vp_notify_network_change() -> c_int {
 
     let closed = inst.app.conns.close_all();
     inst.app.dns_handle.resolver().flush_cache();
+    // 换了底层网络，旧网络下的嗅探结论与 DNS 短期失败缓存同样失效（#14）
+    vp_core::sniff::sniff_cache_clear();
+    vp_app::clear_dns_failure_cache();
     tracing::info!("宿主通知网络变化：已清理 {closed} 条旧连接并刷新 DNS 缓存");
     VP_OK
 }
 
-/// 初始化全局日志输出（支持 trace/debug/info/warn/error），多次调用幂等
+/// 初始化全局日志输出，后续调用更新日志过滤器。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
     let level_str = if log_level.is_null() {
@@ -96,14 +98,13 @@ pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
         }
     };
 
-    INIT_LOGGER_ONCE.call_once(|| {
-        use tracing_subscriber::EnvFilter;
-        let filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&level_str));
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-    });
-
-    VP_OK
+    // 统一走 vp-app 的 logger：宿主初始化与配置热重载共用同一份 reload handle，
+    // 否则两处各自持有一个过滤器会互相覆盖。
+    if vp_app::logger::set_log_level(&level_str) {
+        VP_OK
+    } else {
+        VP_ERR_RUNTIME
+    }
 }
 
 /// 校验配置文本语法与语义完整性
@@ -194,13 +195,24 @@ pub unsafe extern "C" fn vp_start(config_str: *const c_char, tun_fd: c_int) -> c
     let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let injected_fd = if tun_fd >= 0 { Some(tun_fd) } else { None };
 
-    let app = match runtime.block_on(App::start_with_tun_fd(
-        cfg_slice,
-        fmt,
-        &current_dir,
-        true,
-        injected_fd,
-    )) {
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    *CANCEL_START.lock().unwrap() = Some(cancel);
+    let result = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = App::start_with_tun_fd(cfg_slice, fmt, &current_dir, true, injected_fd) => Some(result),
+        }
+    });
+    CANCEL_START.lock().unwrap().take();
+    let Some(result) = result else {
+        // Blocking HTTP jobs may still be draining. Their cancelled futures
+        // cannot commit a cache file or start listeners.
+        runtime.shutdown_timeout(Duration::from_millis(600));
+        set_last_error("VPN startup cancelled");
+        return VP_ERR_RUNTIME;
+    };
+    let app = match result {
         Ok(a) => a,
         Err(e) => {
             set_last_error(format!("内核装配与启动失败: {e}"));
@@ -210,6 +222,65 @@ pub unsafe extern "C" fn vp_start(config_str: *const c_char, tun_fd: c_int) -> c
 
     *guard = Some(CoreInstance { app, runtime });
     VP_OK
+}
+
+// Independent of GLOBAL_CORE: the startup thread holds that lock during assembly.
+static CANCEL_START: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vpcore_VPCore_cancelStartup(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    if let Some(cancel) = CANCEL_START.lock().unwrap().take() {
+        let _ = cancel.send(());
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vpcore_VPCore_tunTerminated(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> u8 {
+    let guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(core) = guard.as_ref() else { return 1 };
+    let tun = core
+        .app
+        .tun_runtime
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    u8::from(tun.as_ref().is_none_or(|rt| rt.data_plane.is_finished()))
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vpcore_VPCore_attachTun(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    fd: i32,
+) -> i32 {
+    // Kotlin probes linkage before starting the router or acquiring a VPN.
+    if fd < 0 {
+        return VP_ERR_INVALID_PARAM;
+    }
+    clear_last_error();
+    let guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(instance) = guard.as_ref() else {
+        set_last_error("VPN core not prepared");
+        return VP_ERR_NOT_RUNNING;
+    };
+    match instance
+        .runtime
+        .block_on(instance.app.attach_android_tun(fd))
+    {
+        Ok(()) => VP_OK,
+        Err(error) => {
+            set_last_error(format!("TUN attach failed: {error}"));
+            VP_ERR_RUNTIME
+        }
+    }
 }
 
 /// 停止当前正在运行的 VP_Core 运行时并释放全部资源

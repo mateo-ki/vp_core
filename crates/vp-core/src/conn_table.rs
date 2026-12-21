@@ -1,11 +1,57 @@
 //! 活动连接表：供外部控制器查询 / 关闭连接。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
+
+/// 连接取消信号：转发路径的统一取消原语。
+///
+/// 与 `AbortHandle` 的差别：取消是**协作式**的——任务在下一个 await 点自行
+/// 收尾（关闭 socket、回写统计、从连接表/会话表移除），而不是被强行丢弃在
+/// 半途。TCP 快速路径（`copy_bidirectional_with_sizes`）与 UDP 会话循环都
+/// 没有可单独 abort 的泵任务，只能靠它退出；`RelayGuard` 与各 UDP 循环在
+/// 退出时释放资源，因此连接表清空后不会留下仍在传输的转发任务。
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 触发取消（幂等，可在持锁状态下调用）
+    pub fn cancel(&self) {
+        if !self.0.cancelled.swap(true, Ordering::SeqCst) {
+            self.0.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 等待取消；已取消时立即返回
+    pub async fn cancelled(&self) {
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        // 先注册唤醒，再检查标志，避免两次检查之间丢失通知
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnMeta {
@@ -36,6 +82,7 @@ struct ConnEntry {
     meta: ConnMeta,
     up: Arc<AtomicU64>,
     down: Arc<AtomicU64>,
+    cancel: CancelToken,
     aborts: Vec<AbortHandle>,
 }
 
@@ -62,11 +109,13 @@ impl Default for ConnTable {
     }
 }
 
-/// register() 的返回：连接 id 与实时流量计数器
+/// register() 的返回：连接 id、实时流量计数器与取消信号
 pub struct RegisteredConn {
     pub id: u64,
     pub up: Arc<AtomicU64>,
     pub down: Arc<AtomicU64>,
+    /// 转发任务据此感知连接被关闭（`kill` / `close_all` / `kill_by_user`）
+    pub cancel: CancelToken,
 }
 
 impl ConnTable {
@@ -78,16 +127,23 @@ impl ConnTable {
         let id = meta.id;
         let up = Arc::new(AtomicU64::new(0));
         let down = Arc::new(AtomicU64::new(0));
+        let cancel = CancelToken::new();
         self.shards[shard_of(id)].lock().unwrap().insert(
             id,
             ConnEntry {
                 meta,
                 up: up.clone(),
                 down: down.clone(),
+                cancel: cancel.clone(),
                 aborts: Vec::new(),
             },
         );
-        RegisteredConn { id, up, down }
+        RegisteredConn {
+            id,
+            up,
+            down,
+            cancel,
+        }
     }
 
     /// 转发任务 spawn 后挂载终止句柄
@@ -105,6 +161,7 @@ impl ConnTable {
         let entry = self.shards[shard_of(id)].lock().unwrap().remove(&id);
         match entry {
             Some(e) => {
+                e.cancel.cancel();
                 for h in e.aborts {
                     h.abort();
                 }
@@ -120,6 +177,7 @@ impl ConnTable {
             let mut inner = shard.lock().unwrap();
             n += inner.len();
             for (_, e) in inner.drain() {
+                e.cancel.cancel();
                 for h in e.aborts {
                     h.abort();
                 }
@@ -140,6 +198,7 @@ impl ConnTable {
                 .collect();
             for id in to_remove {
                 if let Some(e) = inner.remove(&id) {
+                    e.cancel.cancel();
                     for h in e.aborts {
                         h.abort();
                     }

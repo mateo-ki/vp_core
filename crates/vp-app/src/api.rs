@@ -44,6 +44,8 @@ pub struct ApiState {
     pub restart_required_fields: Arc<RwLock<Vec<String>>>,
     /// 多用户管理器（控制面动态管理 + 认证配额限速）
     pub user_manager: Arc<vp_core::UserManager>,
+    /// 后台刷新任务登记处：PUT /configs 热重载时旧的一代必须停掉
+    pub background_tasks: crate::BackgroundTasks,
 }
 
 /// 监听已建立的 controller：启动 accept 循环（同步返回，切断类型环）
@@ -179,8 +181,15 @@ async fn serve(mut stream: tokio::net::TcpStream, st: &ApiState) -> Result<()> {
         }
     }
     let router = st.router.current();
-    let decoded_path = url_decode(&req.path);
-    let segs: Vec<&str> = decoded_path.trim_matches('/').split('/').collect();
+    // 先按原始路径分段，再逐段解码。否则组/节点名中的 %2F 会先被解成
+    // '/' 再参与 split，PUT /proxies/<name> 会多出路径段并直接 404。
+    let segments: Vec<String> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .map(url_decode)
+        .collect();
+    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
 
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["version"]) => {

@@ -83,22 +83,21 @@ pub async fn dispatch_stream(
         && matches!(reply, ClientReply::None)
         && crate::sniff::is_sniffable_port(sess.dst.port)
     {
-        // 嗅探结果短缓存：同目标短时重复建连（浏览器并发连）免重复 30ms 嗅探等待
+        // 每次连接都自己嗅探（共享 IP 上不能复用别的连接的域名），
+        // 嗅不到时才用短缓存兜底。
         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
             unreachable!("外层 if 已保证 Ip 分支");
         };
-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
-            debug!("sniff: 嗅探缓存命中 {} -> {}", sess.dst, domain);
-            sess.dst.host = vp_common::Host::Domain(domain);
-        } else {
-            let (sniffed, peeked) =
-                crate::sniff::sniff_stream(client, std::time::Duration::from_millis(30)).await;
-            client = peeked;
-            if let Some(domain) = sniffed {
+        let (domain, from_cache, peeked) =
+            vp_core::sniff::sniff_tcp_stream_cached(client, dst_ip, sess.dst.port).await;
+        client = peeked;
+        if let Some(domain) = domain {
+            if from_cache {
+                debug!("sniff: 缓存兜底 {} -> {}", sess.dst, domain);
+            } else {
                 debug!("sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
-                vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
-                sess.dst.host = vp_common::Host::Domain(domain);
             }
+            sess.dst.host = vp_common::Host::Domain(domain);
         }
     }
 

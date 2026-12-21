@@ -36,6 +36,11 @@ pub struct TunConfig {
     pub mtu: u16,
     /// fake-ip 池网段
     pub fake_ip_range: String,
+    /// Fake-IP 全局开关（订阅/客户端 `dns.enhanced-mode: fake-ip`）。
+    ///
+    /// Android 上 TUN 始终启用，但用户可以在 App 里关闭 Fake-IP；此时 DNS 应答
+    /// 必须返回真实解析结果，不能因为 TUN 存在就继续分配虚拟 IP。
+    pub fake_ip_enabled: bool,
     pub dns_hijack: bool,
     /// 移动端 (Android VpnService / iOS) 注入的文件描述符
     pub fd: Option<i32>,
@@ -50,11 +55,53 @@ impl Default for TunConfig {
             netmask: "255.255.0.0".parse().unwrap(),
             mtu: 1500,
             fake_ip_range: "198.18.0.0/16".into(),
+            fake_ip_enabled: true,
             dns_hijack: true,
             fd: None,
             ring_capacity: None,
         }
     }
+}
+
+/// TUN 数据面健康状态。
+///
+/// 数据面任务异常退出（设备 fd 失效、ipstack 永久失败等）时更新这份状态：
+/// 宿主与 `GET /configs` 能看到真实运行情况，监督任务据此重启数据面，
+/// 而不是只打一条告警日志后静默断流。
+#[derive(Debug, Clone, Default)]
+pub struct TunHealth {
+    pub running: bool,
+    /// 最近一次异常退出的原因；正常停止时为 None
+    pub error: Option<String>,
+    /// 累计异常退出次数
+    pub failures: u32,
+}
+
+impl TunHealth {
+    fn mark_running(&mut self) {
+        self.running = true;
+        self.error = None;
+    }
+
+    fn mark_failed(&mut self, reason: String) {
+        self.running = false;
+        self.failures = self.failures.saturating_add(1);
+        self.error = Some(reason);
+    }
+
+    fn mark_stopped(&mut self) {
+        self.running = false;
+    }
+}
+
+/// 数据面任务与外部观察者共享的健康状态。
+pub type SharedTunHealth = Arc<std::sync::Mutex<TunHealth>>;
+
+pub fn new_tun_health() -> SharedTunHealth {
+    Arc::new(std::sync::Mutex::new(TunHealth {
+        running: true,
+        ..Default::default()
+    }))
 }
 
 pub struct TunInbound {
@@ -64,6 +111,10 @@ pub struct TunInbound {
     resolver: Option<Arc<Resolver>>,
     fake_ip_filter: Vec<String>,
     ipv6: bool,
+    /// 热重载后 DNS 上游/hosts/过滤名单/ipv6 都要跟着换。存活期间一直读这份
+    /// 实时句柄，而不是启动时那份快照 —— 否则 DNS 设置热重载后 TUN 仍用旧值。
+    dns_handle: Option<Arc<vp_dns::DnsRuntimeHandle>>,
+    health: SharedTunHealth,
 }
 
 impl TunInbound {
@@ -75,7 +126,14 @@ impl TunInbound {
             resolver: None,
             fake_ip_filter: Vec::new(),
             ipv6: false,
+            dns_handle: None,
+            health: new_tun_health(),
         }
+    }
+
+    /// 共享的数据面健康状态（由宿主/监督任务读取）
+    pub fn health(&self) -> SharedTunHealth {
+        self.health.clone()
     }
 
     pub fn with_dns(
@@ -102,7 +160,15 @@ impl TunInbound {
             resolver: None,
             fake_ip_filter: Vec::new(),
             ipv6: false,
+            dns_handle: None,
+            health: new_tun_health(),
         }
+    }
+
+    /// 绑定可热替换的 DNS 运行时句柄：DNS 热重载后数据面立即读到新配置。
+    pub fn with_dns_handle(mut self, handle: Arc<vp_dns::DnsRuntimeHandle>) -> Self {
+        self.dns_handle = Some(handle);
+        self
     }
 }
 
@@ -142,14 +208,24 @@ impl TunInbound {
         };
         let filter = Arc::new(self.fake_ip_filter.clone());
         let ipv6 = self.ipv6;
+        let dns_handle = self.dns_handle.clone();
         info!(
             "TUN 已启动: {} mtu={} fakeip={}",
             cfg.address, cfg.mtu, cfg.fake_ip_range
         );
+        let health = self.health.clone();
+        health.lock().unwrap().mark_running();
         Ok(tokio::spawn(async move {
-            if let Err(e) = run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dev).await
-            {
-                warn!("TUN 数据面退出: {e}");
+            // 数据面异常退出必须留下可观测的痕迹：只打一条 warn 再无人知晓，
+            // 表现为"VPN 显示已连接但全部流量不通"。
+            let outcome =
+                run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dns_handle, dev).await;
+            match outcome {
+                Ok(()) => health.lock().unwrap().mark_stopped(),
+                Err(e) => {
+                    warn!("TUN 数据面异常退出: {e}");
+                    health.lock().unwrap().mark_failed(e.to_string());
+                }
             }
         }))
     }
@@ -263,6 +339,111 @@ async fn create_tun_device(cfg: &TunConfig) -> Result<Box<dyn vp_core::ProxyStre
     Ok(Box::new(vp_core::stream::Opaque(dev)))
 }
 
+// ipstack only selects successful reads. Signal EOF and device errors to
+// the owner as well, so a broken fd cannot leave accept() waiting forever.
+struct WatchedTun<D> {
+    dev: D,
+    failed: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+impl<D: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WatchedTun<D> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        let before = buf.remaining();
+        let result = std::pin::Pin::new(&mut this.dev).poll_read(cx, buf);
+        let reason = match &result {
+            Poll::Ready(Ok(())) if before > 0 && before == buf.remaining() => "TUN EOF".into(),
+            Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => format!("TUN read: {e}"),
+            _ => return result,
+        };
+        if let Some(tx) = this.failed.take() {
+            let _ = tx.send(reason);
+        }
+        Poll::Pending
+    }
+}
+
+impl<D: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WatchedTun<D> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().dev).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().dev).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().dev).poll_shutdown(cx)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// TUN DNS 应答用的实时配置来源：有热替换句柄时每次查询都读最新快照，
+/// 没有时退回启动时的固定快照（单测与旧路径）。
+#[derive(Clone)]
+enum LiveDns {
+    Handle(Arc<vp_dns::DnsRuntimeHandle>),
+    Fixed {
+        resolver: Arc<Resolver>,
+        filter: Arc<Vec<String>>,
+        ipv6: bool,
+    },
+}
+
+impl LiveDns {
+    fn pool_for_flow(&self, fallback: &Arc<FakeIpPool>, enabled: bool) -> (Arc<FakeIpPool>, bool) {
+        match self {
+            Self::Handle(handle) => match handle.snapshot().fake_ip {
+                Some(pool) => (pool, true),
+                None => (fallback.clone(), false),
+            },
+            Self::Fixed { .. } => (fallback.clone(), enabled),
+        }
+    }
+
+    /// (resolver, fake-ip 过滤名单, ipv6, Fake-IP 是否开启)
+    ///
+    /// 句柄快照里 `fake_ip` 为 None 就是用户关掉 Fake-IP：热重载 swap 之后
+    /// 数据面立刻按"不要虚拟 IP"处理，不必重建 TUN。
+    fn snapshot(&self, startup_fake_ip: bool) -> (Arc<Resolver>, Arc<Vec<String>>, bool, bool) {
+        match self {
+            LiveDns::Handle(handle) => {
+                let cfg = handle.snapshot();
+                (
+                    cfg.resolver,
+                    cfg.fake_ip_filter,
+                    cfg.ipv6,
+                    cfg.fake_ip.is_some(),
+                )
+            }
+            LiveDns::Fixed {
+                resolver,
+                filter,
+                ipv6,
+            } => (resolver.clone(), filter.clone(), *ipv6, startup_fake_ip),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with_device<D>(
     cfg: TunConfig,
@@ -272,46 +453,70 @@ async fn run_with_device<D>(
     resolver: Arc<Resolver>,
     filter: Arc<Vec<String>>,
     ipv6: bool,
+    dns_handle: Option<Arc<vp_dns::DnsRuntimeHandle>>,
     dev: D,
 ) -> Result<()>
 where
     D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let dns = DnsGate::new(DNS_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
     let mut stack_cfg = IpStackConfig::default();
     stack_cfg
         .mtu(cfg.mtu)
         .map_err(|e| Error::Config(format!("MTU 非法: {e}")))?;
     stack_cfg.packet_information(false);
-    // 用户态 TCP 栈缓冲调优：ipstack 默认 read_buffer/max_unacked 仅 16KB，
-    // 高 BDP 跨洋链路（1Gbps×200ms ≈ 25MB 窗口需求）下单流吞吐被死死压住；
-    // 256KB 读缓冲 + 1MB 未确认窗口可提升单流吞吐一个数量级（内存代价 ≈ 每活跃流 ~1.25MB）
+    // Charge the configured read and unacked windows for the lifetime of each flow.
+    let bounded = vp_common::budget::total() != 0;
     let mut tcp_cfg = ipstack::TcpConfig::default();
-    tcp_cfg.read_buffer_size = 256 * 1024;
-    tcp_cfg.max_unacked_bytes = 1024 * 1024;
+    tcp_cfg.read_buffer_size = if bounded { 64 * 1024 } else { 256 * 1024 };
+    tcp_cfg.max_unacked_bytes = if bounded { 192 * 1024 } else { 1024 * 1024 };
+    let window_bytes = tcp_cfg.read_buffer_size + tcp_cfg.max_unacked_bytes as usize;
     stack_cfg.with_tcp_config(tcp_cfg);
-    let mut stack = IpStack::new(stack_cfg, dev);
+    let (tx, mut failure) = tokio::sync::oneshot::channel();
+    let mut stack = IpStack::new(
+        stack_cfg,
+        WatchedTun {
+            dev,
+            failed: Some(tx),
+        },
+    );
+    let live_dns = match dns_handle {
+        Some(handle) => LiveDns::Handle(handle),
+        None => LiveDns::Fixed {
+            resolver,
+            filter,
+            ipv6,
+        },
+    };
 
     loop {
-        let stream = match stack.accept().await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("ipstack accept 失败: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
+        let stream = tokio::select! {
+            reason = &mut failure => {
+                return Err(Error::Other(reason.unwrap_or_else(|_| "TUN driver stopped".into())));
             }
+            // ipstack 1.0.1 returns AcceptError only when its channel is closed.
+            stream = stack.accept() => stream.map_err(|e| Error::Other(format!("TUN accept: {e}")))?,
         };
         let ctx = ctx.clone();
         let tag = tag.clone();
         let pool = pool.clone();
-        let resolver = resolver.clone();
-        let filter = filter.clone();
+        let dns = dns.clone();
+        let live_dns = live_dns.clone();
         let dns_hijack = cfg.dns_hijack;
+        let (pool, fake_ip_enabled) = live_dns.pool_for_flow(&pool, cfg.fake_ip_enabled);
         tokio::spawn(async move {
             match stream {
                 IpStackStream::Tcp(tcp) => {
+                    let Some(_window) =
+                        vp_common::budget::try_acquire(vp_common::ResourceKind::Tcp, window_bytes)
+                    else {
+                        return;
+                    };
                     let dst_ip = tcp.peer_addr().ip();
                     let dst_port = tcp.peer_addr().port();
-                    let fake_domain = pool.reverse(dst_ip);
+                    // Fake-IP 关闭时不反查：池可能还被独立 DNS 或旧映射占用，
+                    // 但此刻用户的设置是"不要虚拟 IP"。
+                    let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
                     let dst = match &fake_domain {
                         Some(d) => vp_common::DstAddr::new(d.clone(), dst_port),
                         None => vp_common::DstAddr::ip(dst_ip, dst_port),
@@ -325,10 +530,10 @@ where
                     let dst_ip = udp.peer_addr().ip();
                     let dst_port = udp.peer_addr().port();
                     if dns_hijack && dst_port == 53 {
-                        handle_dns(udp, pool, resolver, filter, ipv6).await;
+                        handle_dns(udp, dns, pool, live_dns, fake_ip_enabled).await;
                         return;
                     }
-                    let fake_domain = pool.reverse(dst_ip);
+                    let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
                     let dst = match &fake_domain {
                         Some(d) => vp_common::DstAddr::new(d.clone(), dst_port),
                         None => vp_common::DstAddr::ip(dst_ip, dst_port),
@@ -381,26 +586,24 @@ async fn dispatch_tcp(
         }
     }
 
-    // 协议嗅探优化：对常见 Web 端口纯 IP 目标窥探首包 SNI / HTTP Host
+    // 协议嗅探优化：对常见 Web 端口纯 IP 目标窥探首包 SNI / HTTP Host。
+    // 每次连接都自己嗅探：共享 IP 场景下复用别的连接嗅到的域名会分错流。
     if matches!(sess.dst.host, vp_common::Host::Ip(_))
         && vp_core::sniff::is_sniffable_port(sess.dst.port)
     {
-        // 嗅探结果短缓存：同目标短时重复建连（浏览器并发连）免重复 30ms 嗅探等待
         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
             unreachable!("外层 if 已保证 Ip 分支");
         };
-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
-            debug!("tun sniff: 缓存命中 {} -> {}", sess.dst, domain);
-            sess.dst.host = vp_common::Host::Domain(domain);
-        } else {
-            let (sniffed, peeked) =
-                vp_core::sniff_stream(client, std::time::Duration::from_millis(30)).await;
-            client = peeked;
-            if let Some(domain) = sniffed {
+        let (domain, from_cache, peeked) =
+            vp_core::sniff::sniff_tcp_stream_cached(client, dst_ip, sess.dst.port).await;
+        client = peeked;
+        if let Some(domain) = domain {
+            if from_cache {
+                debug!("tun sniff: 缓存兜底 {} -> {}", sess.dst, domain);
+            } else {
                 debug!("tun sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
-                vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
-                sess.dst.host = vp_common::Host::Domain(domain);
             }
+            sess.dst.host = vp_common::Host::Domain(domain);
         }
     }
 
@@ -467,33 +670,41 @@ async fn dispatch_udp(
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
-    let mut up_buf = [0u8; 65535];
+    let mut upload = vp_common::get_udp_buf()
+        .ok_or_else(|| Error::Other("TUN UDP buffer budget exhausted".into()))?;
+    let up_buf = upload.buf_mut();
     let mut first_n: Option<usize> = None;
 
-    // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI
+    // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI。
+    // 与 TCP 一致：本次嗅探结果永远优先，缓存只在本次拿不到域名时兜底，
+    // 且缓存按 UDP 独立存放，不与同一端口上的 TCP 结论串用。
     if matches!(sess.dst.host, vp_common::Host::Ip(_))
         && matches!(sess.dst.port, 443 | 8443 | 2053 | 2083 | 2087 | 2096)
     {
-        // 嗅探结果短缓存：同目标短时重复建流免除重复的 HKDF+AES-GCM 首包解密
         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
             unreachable!("外层 if 已保证 Ip 分支");
         };
-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
-            debug!("tun quic sniff: 缓存命中 {} -> {}", sess.dst, domain);
-            sess.dst.host = vp_common::Host::Domain(domain);
-        } else if let Ok(Ok(n)) =
-            tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(&mut up_buf)).await
+        let mut domain = None;
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(up_buf)).await
         {
-            if n > 0 {
-                first_n = Some(n);
-                if let Some(domain) = vp_core::sniff::sniff_quic_sni(&up_buf[..n]) {
-                    debug!("tun quic sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
-                    vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
-                    sess.dst.host = vp_common::Host::Domain(domain);
-                }
-            } else {
+            if n == 0 {
                 return Ok(());
             }
+            first_n = Some(n);
+            domain = vp_core::sniff::sniff_quic_sni(&up_buf[..n]);
+            if let Some(d) = &domain {
+                debug!("tun quic sniff: 嗅探到真实域名 {} -> {}", sess.dst, d);
+                vp_core::sniff::sniff_cache_put(
+                    vp_core::SniffProto::Udp,
+                    dst_ip,
+                    sess.dst.port,
+                    d.clone(),
+                );
+            }
+        }
+        if let Some(domain) = domain {
+            sess.dst.host = vp_common::Host::Domain(domain);
         }
     }
 
@@ -549,112 +760,165 @@ async fn dispatch_udp(
         vp_common::Host::Ip(ip) => SocketAddr::new(*ip, sess.dst.port),
         vp_common::Host::Domain(_) => SocketAddr::new(udp.peer_addr().ip(), sess.dst.port),
     };
-    if let Some(n) = first_n {
-        let pkt = UdpPacket {
-            src: dst_addr,
-            dst: dst_addr,
-            data: up_buf[..n].to_vec().into(),
-        };
-        if conn.send(&pkt).await.is_err() {
-            ctx.conns.remove(rc.id);
-            return Ok(());
+    // Cancel the entire session, including the first send and blocked writes.
+    let cancel = rc.cancel.clone();
+    let forward = async {
+        if let Some(n) = first_n {
+            let pkt = UdpPacket {
+                src: dst_addr,
+                dst: dst_addr,
+                data: up_buf[..n].to_vec().into(),
+            };
+            if conn.send(&pkt).await.is_err() {
+                return;
+            }
+            rc.up
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            ctx.stats.add_up(n as u64);
         }
-        rc.up
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        ctx.stats.add_up(n as u64);
-    }
-    let idle_timeout = std::time::Duration::from_secs(60);
-    loop {
-        tokio::select! {
-            biased;
-            up = udp.read(&mut up_buf) => {
-                match up {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let pkt = UdpPacket {
-                            src: dst_addr,
-                            dst: dst_addr,
-                            data: up_buf[..n].to_vec().into(),
-                        };
-                        if conn.send(&pkt).await.is_err() {
-                            break;
-                        }
-                        rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                        ctx.stats.add_up(n as u64);
+        enum Event {
+            Up(std::io::Result<usize>),
+            Down(Result<UdpPacket>),
+        }
+        let mut prefer_up = first_n.is_none();
+        loop {
+            let idle = tokio::time::sleep(std::time::Duration::from_secs(60));
+            let event = if prefer_up {
+                tokio::select! {
+                    biased;
+                    _ = idle => break,
+                    up = udp.read(up_buf) => Event::Up(up),
+                    down = conn.recv() => Event::Down(down),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = idle => break,
+                    down = conn.recv() => Event::Down(down),
+                    up = udp.read(up_buf) => Event::Up(up),
+                }
+            };
+            match event {
+                Event::Up(Ok(0) | Err(_)) | Event::Down(Err(_)) => break,
+                Event::Up(Ok(n)) => {
+                    let pkt = UdpPacket {
+                        src: dst_addr,
+                        dst: dst_addr,
+                        data: bytes::Bytes::copy_from_slice(&up_buf[..n]),
+                    };
+                    if conn.send(&pkt).await.is_err() {
+                        break;
                     }
+                    rc.up
+                        .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    ctx.stats.add_up(n as u64);
+                    prefer_up = false;
+                }
+                Event::Down(Ok(pkt)) => {
+                    use tokio::io::AsyncWriteExt;
+                    if udp.write_all(&pkt.data).await.is_err() {
+                        break;
+                    }
+                    rc.down
+                        .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    ctx.stats.add_down(pkt.data.len() as u64);
+                    prefer_up = true;
                 }
             }
-            r = conn.recv() => {
-                match r {
-                    Ok(pkt) => {
-                        use tokio::io::AsyncWriteExt;
-                        if udp.write_all(&pkt.data).await.is_err() {
-                            break;
-                        }
-                        rc.down
-                            .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                        ctx.stats.add_down(pkt.data.len() as u64);
-                    }
-                    Err(_) => break,
-                }
-            }
-            _ = tokio::time::sleep(idle_timeout) => {
-                // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
-                break;
-            }
+            tokio::task::consume_budget().await;
         }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = forward => {}
     }
     ctx.conns.remove(rc.id);
     Ok(())
 }
 
-/// DNS 劫持：就地并发应答（fake-ip / PTR / Type 65 极速空应答 / 防环路物理出站上游转发）
+mod dns_gate;
+use dns_gate::{DNS_LIMIT, DnsGate, servfail};
+pub use dns_gate::{DnsMetrics, clear_dns_fail_cache, dns_metrics, set_dns_concurrency};
+
 async fn handle_dns(
     udp: ipstack::IpStackUdpStream,
+    gate: Arc<DnsGate>,
     pool: Arc<FakeIpPool>,
-    resolver: Arc<Resolver>,
-    filter: Arc<Vec<String>>,
-    ipv6: bool,
+    live_dns: LiveDns,
+    fake_ip_enabled: bool,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut reader, mut writer) = tokio::io::split(udp);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<dns_gate::Reply>(64);
     let writer_task = tokio::spawn(async move {
-        while let Some(resp) = rx.recv().await {
-            if writer.write_all(&resp).await.is_err() {
+        while let Some(reply) = rx.recv().await {
+            if let Ok(Err(_)) =
+                tokio::time::timeout_at(reply.deadline, writer.write_all(&reply.bytes)).await
+            {
                 break;
             }
         }
     });
-
     let mut buf = vec![0u8; 1500];
-    loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(n) if n > 0 => n,
-            _ => break,
-        };
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 || tx.is_closed() {
+            break;
+        }
+        if n < 12 || vp_dns::wire::parse_query(&buf[..n]).is_none() {
+            continue;
+        }
+        // Bound queued and executing work before copying packets or spawning.
+        let Some(ticket) = gate.admit() else { continue };
         let query = buf[..n].to_vec();
         let pool = pool.clone();
-        let resolver = resolver.clone();
-        let filter = filter.clone();
-        let tx = tx.clone();
+        let (gate, tx) = (gate.clone(), tx.clone());
+        // 每条查询读一次实时快照：热重载后的上游/hosts/过滤名单/ipv6/Fake-IP 开关立刻生效。
+        let (resolver, filter, ipv6, live_fake_ip, pool) = match &live_dns {
+            LiveDns::Handle(handle) => {
+                let snap = handle.snapshot();
+                (
+                    snap.resolver,
+                    snap.fake_ip_filter,
+                    snap.ipv6,
+                    snap.fake_ip.is_some(),
+                    snap.fake_ip.unwrap_or_else(|| pool.clone()),
+                )
+            }
+            LiveDns::Fixed { .. } => {
+                let (resolver, filter, ipv6, enabled) = live_dns.snapshot(fake_ip_enabled);
+                (resolver, filter, ipv6, enabled, pool.clone())
+            }
+        };
         tokio::spawn(async move {
-            let resp = build_dns_reply(&query, &pool, &resolver, &filter, ipv6).await;
-            let _ = tx.send(resp).await;
+            let bytes = gate
+                .answer_with_cache(
+                    &query,
+                    ticket.deadline,
+                    resolver.cache_enabled(),
+                    build_dns_reply(&query, &pool, &resolver, &filter, ipv6, live_fake_ip),
+                )
+                .await;
+            let _ = tx.try_send(dns_gate::Reply {
+                deadline: ticket.deadline,
+                bytes,
+                _ticket: ticket,
+            });
         });
     }
-
     drop(tx);
     let _ = writer_task.await;
 }
 
+/// `fake_ip_enabled` 是全局 Fake-IP 开关：关闭时一律走真实解析，
+/// 与独立 DNS 服务（`dns.enhanced-mode` 非 fake-ip）保持同一语义。
 pub async fn build_dns_reply(
     query: &[u8],
     pool: &Arc<FakeIpPool>,
     resolver: &Arc<Resolver>,
     filter: &[String],
     ipv6: bool,
+    fake_ip_enabled: bool,
 ) -> Vec<u8> {
     let Some((_id, name, qtype)) = vp_dns::wire::parse_query(query) else {
         return vp_dns::wire::build_empty_response(query);
@@ -665,12 +929,19 @@ pub async fn build_dns_reply(
     const SVCB: u16 = 64;
     const HTTPS: u16 = 65;
 
-    let fake_mode = !vp_dns::is_fake_ip_filtered(&name, filter);
+    if matches!(qtype, A | AAAA) {
+        if let Some(ips) = resolver.lookup_hosts(&name, true) {
+            return address_reply(query, &ips, qtype == AAAA);
+        }
+    }
+    let fake_mode = fake_ip_enabled && !vp_dns::is_fake_ip_filtered(&name, filter);
 
     if qtype == PTR {
-        if let Some(ip) = parse_ptr_name(&name) {
-            if let Some(domain) = pool.reverse(IpAddr::V4(ip)) {
-                return vp_dns::wire::build_ptr_response(query, &domain);
+        if fake_ip_enabled {
+            if let Some(ip) = parse_ptr_name(&name) {
+                if let Some(domain) = pool.reverse(IpAddr::V4(ip)) {
+                    return vp_dns::wire::build_ptr_response(query, &domain);
+                }
             }
         }
     } else if qtype == A && fake_mode {
@@ -686,26 +957,63 @@ pub async fn build_dns_reply(
         return vp_dns::wire::build_empty_response(query);
     }
 
-    // 过滤名单域名或其它记录类型：通过物理网卡防环路 UDP 套接字转发上游
-    if let Some(up) = resolver.first_udp_server() {
-        if let Ok(fwd) = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap()) {
-            if fwd.connect(up).await.is_ok() && fwd.send(query).await.is_ok() {
-                let mut buf = vec![0u8; 1500];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout(std::time::Duration::from_millis(1500), fwd.recv(&mut buf))
-                        .await
+    if matches!(qtype, A | AAAA) {
+        return match resolver.resolve_tun(&name, qtype == AAAA).await {
+            Ok(ips) => address_reply(query, &ips, qtype == AAAA),
+            Err(Error::DnsCode(code)) => {
+                let mut reply = vp_dns::wire::build_empty_response(query);
+                reply[3] |= code & 15;
+                reply
+            }
+            Err(_) => servfail(query),
+        };
+    }
+
+    // Preserve the raw wire response for non-address record types when a UDP upstream exists.
+    // DoH-only configs have no UDP upstream: reply with NOERROR empty rather than SERVFAIL
+    // so browsers and stub resolvers do not stall or fall back on Type 65 HTTPS queries.
+    let Some(up) = resolver.first_udp_server() else {
+        return vp_dns::wire::build_empty_response(query);
+    };
+    if let Ok(fwd) = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap()) {
+        if fwd.connect(up).await.is_ok() && fwd.send(query).await.is_ok() {
+            let mut buf = vec![0u8; 1500];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), fwd.recv(&mut buf))
+                    .await
+            {
+                let out = buf[..n].to_vec();
+                if n < 12
+                    || out[2] & 0x80 == 0
+                    || vp_dns::wire::parse_query(&out) != vp_dns::wire::parse_query(query)
                 {
-                    let mut out = buf[..n].to_vec();
-                    if query.len() >= 2 && out.len() >= 2 {
-                        out[0] = query[0];
-                        out[1] = query[1];
-                    }
-                    return out;
+                    return servfail(query);
                 }
+                return out;
             }
         }
     }
-    vp_dns::wire::build_empty_response(query)
+    servfail(query)
+}
+
+fn address_reply(query: &[u8], ips: &[IpAddr], v6: bool) -> Vec<u8> {
+    let mut response = vp_dns::wire::build_empty_response(query);
+    let header = response.len();
+    let mut count = 0u16;
+    for ip in ips {
+        let answer = match ip {
+            IpAddr::V4(ip) if !v6 => vp_dns::wire::build_a_response(query, *ip),
+            IpAddr::V6(ip) if v6 => vp_dns::wire::build_aaaa_response(query, *ip),
+            _ => continue,
+        };
+        if response.len() + answer.len() - header > 512 {
+            break;
+        }
+        response.extend_from_slice(&answer[header..]);
+        count += 1;
+    }
+    response[6..8].copy_from_slice(&count.to_be_bytes());
+    response
 }
 
 fn parse_ptr_name(name: &str) -> Option<std::net::Ipv4Addr> {
@@ -735,30 +1043,74 @@ mod tests {
         let resolver = Arc::new(Resolver::system());
         let filter: Vec<String> = Vec::new();
         let q = wire::build_query(0xabcd, "www.google.com", wire::QType::A);
-        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false).await;
+        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
         let msg = wire::parse_response(&reply).unwrap();
         assert_eq!(msg.id, 0xabcd);
         let ips = wire::extract_ips(&msg, wire::TYPE_A);
         assert_eq!(ips.len(), 1);
         assert!(pool.contains(ips[0].0), "应返回 fake-ip");
         // 稳定性
-        let reply2 = build_dns_reply(&q, &pool, &resolver, &filter, false).await;
+        let reply2 = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
         let ip2 = wire::extract_ips(&wire::parse_response(&reply2).unwrap(), wire::TYPE_A)[0].0;
         assert_eq!(ips[0].0, ip2);
 
         // AAAA → 空应答
         let q6 = wire::build_query(0x0002, "www.google.com", wire::QType::Aaaa);
-        let r6 = build_dns_reply(&q6, &pool, &resolver, &filter, false).await;
+        let r6 = build_dns_reply(&q6, &pool, &resolver, &filter, false, true).await;
         assert!(wire::extract_ips(&wire::parse_response(&r6).unwrap(), wire::TYPE_AAAA).is_empty());
 
         // HTTPS (Type 65) → 极速空应答（根除浏览器 3 秒卡顿）
         let q_https = wire::build_query(0x0065, "www.google.com", wire::QType::Https);
-        let r_https = build_dns_reply(&q_https, &pool, &resolver, &filter, false).await;
+        let r_https = build_dns_reply(&q_https, &pool, &resolver, &filter, false, true).await;
         let msg_https = wire::parse_response(&r_https).unwrap();
         assert_eq!(msg_https.id, 0x0065);
         assert!(
             msg_https.answers.is_empty(),
             "Fake-IP 域名 Type 65 应立即返回空应答"
+        );
+    }
+
+    /// 回归（#02）：Fake-IP 关闭后，TUN DNS 劫持不得再返回虚拟 IP。
+    /// 之前只要 TUN 在跑（Android 恒为启用），池还在就继续应答 198.18.x.x。
+    #[tokio::test]
+    async fn dns_hijack_respects_fake_ip_switch() {
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
+        // 无 UDP 上游、无系统解析 → 关闭 fake-ip 时只能返回空应答，
+        // 但绝不能是池里的虚拟 IP
+        let resolver = Arc::new(Resolver::new(vec![]));
+        let filter: Vec<String> = Vec::new();
+        let q = wire::build_query(0x1111, "switch.example", wire::QType::A);
+
+        let fake = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
+        let fake_ips = wire::extract_ips(&wire::parse_response(&fake).unwrap(), wire::TYPE_A);
+        assert_eq!(fake_ips.len(), 1, "开启时返回虚拟 IP");
+        assert!(pool.contains(fake_ips[0].0));
+
+        let real = build_dns_reply(&q, &pool, &resolver, &filter, false, false).await;
+        let real_ips = wire::extract_ips(&wire::parse_response(&real).unwrap(), wire::TYPE_A);
+        assert!(
+            real_ips.is_empty(),
+            "关闭 Fake-IP 后不得返回虚拟 IP: {real_ips:?}"
+        );
+
+        // PTR 同样尊重开关
+        let ip = pool.allocate("switch.example").unwrap();
+        let o = ip.octets();
+        let ptr = format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0]);
+        let mut qptr = wire::build_query(0x22, &ptr, wire::QType::A);
+        let len = qptr.len();
+        qptr[len - 4] = 0;
+        qptr[len - 3] = 12;
+        let on = build_dns_reply(&qptr, &pool, &resolver, &filter, false, true).await;
+        assert_eq!(
+            wire::parse_response(&on).unwrap().answers.len(),
+            1,
+            "开启时 PTR 可反查"
+        );
+        let off = build_dns_reply(&qptr, &pool, &resolver, &filter, false, false).await;
+        assert!(
+            wire::parse_response(&off).unwrap().answers.is_empty(),
+            "关闭后 PTR 不得反查出域名"
         );
     }
 
@@ -776,7 +1128,7 @@ mod tests {
         let len = q.len();
         q[len - 4] = 0;
         q[len - 3] = 12;
-        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false).await;
+        let reply = build_dns_reply(&q, &pool, &resolver, &filter, false, true).await;
         // rdata 末段: [len hi][len lo][labels...]
         let msg = wire::parse_response(&reply).unwrap();
         assert_eq!(msg.answers.len(), 1);
@@ -785,5 +1137,96 @@ mod tests {
             [vec![3], b"ptr".to_vec(), vec![4], b"test".to_vec(), vec![0]].concat();
         let tail = &reply[reply.len() - expect.len()..];
         assert_eq!(tail, &expect[..], "PTR rdata 应含域名标签");
+    }
+
+    /// 实时 DNS 句柄：热重载 swap 之后，TUN 数据面的 DNS 应答立刻跟着换，
+    /// 不用重建 TUN。之前数据面把启动时的 resolver/filter/ipv6 克隆一份存死，
+    /// DNS 设置热重载后 TUN 仍按旧配置应答。
+    #[tokio::test]
+    async fn tun_dns_uses_live_handle_after_reload() {
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
+        let handle = Arc::new(vp_dns::DnsRuntimeHandle::new(
+            Arc::new(Resolver::new(vec![])),
+            Some(pool.clone()),
+            Vec::new(),
+            false,
+        ));
+        let live = LiveDns::Handle(handle.clone());
+
+        // 初始：Fake-IP 开、ipv6 关
+        let (_, _, ipv6, fake_ip) = live.snapshot(true);
+        assert!(!ipv6);
+        assert!(fake_ip, "句柄里有池 → Fake-IP 视为开启");
+
+        // 热重载把 Fake-IP 关掉（swap 成 None）+ ipv6 打开
+        handle.swap(
+            Arc::new(Resolver::new(vec![])),
+            None,
+            vec!["+.lan".into()],
+            true,
+        );
+        let (_, filter, ipv6, fake_ip) = live.snapshot(true);
+        assert!(ipv6, "ipv6 随快照更新");
+        assert!(!fake_ip, "池被清掉后数据面不得再按 Fake-IP 应答");
+        assert_eq!(filter.as_slice(), ["+.lan"], "过滤名单随快照更新");
+
+        // 没有句柄时仍用启动快照
+        let fixed = LiveDns::Fixed {
+            resolver: Arc::new(Resolver::new(vec![])),
+            filter: Arc::new(Vec::new()),
+            ipv6: false,
+        };
+        let (_, _, ipv6, fake_ip) = fixed.snapshot(true);
+        assert!(!ipv6);
+        assert!(fake_ip);
+    }
+
+    /// #08：数据面健康状态要如实反映异常退出，供宿主上报与恢复。
+    #[test]
+    fn tun_health_tracks_failures() {
+        let h = new_tun_health();
+        {
+            let g = h.lock().unwrap();
+            assert!(g.running);
+            assert_eq!(g.failures, 0);
+            assert!(g.error.is_none());
+        }
+        // 状态对象是共享的：拿到句柄的一侧能看到更新
+        let another = h.clone();
+        h.lock().unwrap().mark_failed("device gone".into());
+        let g = another.lock().unwrap();
+        assert!(!g.running);
+        assert_eq!(g.failures, 1);
+        assert_eq!(g.error.as_deref(), Some("device gone"));
+        drop(g);
+
+        h.lock().unwrap().mark_running();
+        let g = h.lock().unwrap();
+        assert!(g.running, "重建成功后应恢复 running");
+        assert!(g.error.is_none(), "恢复后清掉上次错误");
+        assert_eq!(g.failures, 1, "累计失败次数保留");
+        drop(g);
+
+        h.lock().unwrap().mark_stopped();
+        assert!(!h.lock().unwrap().running);
+    }
+}
+
+#[tokio::test]
+async fn tun_eof_notifies_supervisor() {
+    let (dev, peer) = tokio::io::duplex(32);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut stack = IpStack::new(
+        IpStackConfig::default(),
+        WatchedTun {
+            dev,
+            failed: Some(tx),
+        },
+    );
+    drop(peer);
+    tokio::select! {
+        reason = rx => assert_eq!(reason.unwrap(), "TUN EOF"),
+        _ = stack.accept() => panic!("unexpected stream"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("silent EOF"),
     }
 }

@@ -144,6 +144,8 @@ impl Config {
             resource_limits: ResourceLimitsSpec {
                 max_connections: self.resource_limits.max_connections,
                 max_connections_per_inbound: self.resource_limits.max_connections_per_inbound,
+                memory_bytes: self.resource_limits.memory_bytes,
+                dns_concurrency: self.resource_limits.dns_concurrency,
             },
         };
 
@@ -318,6 +320,7 @@ impl From<VpIr> for Config {
                 filter: g.filter,
                 exclude_filter: g.exclude_filter,
                 fallback: g.fallback,
+                default: g.default,
                 disable_udp: Some(g.disable_udp),
             })
             .collect();
@@ -360,6 +363,9 @@ impl From<VpIr> for Config {
             fake_ip_range: ir.dns.fake_ip.as_ref().map(|f| f.ip_range.clone()),
             fake_ip_filter: ir.dns.fake_ip.map(|f| f.filters).unwrap_or_default(),
             enhanced_mode: None,
+            cache_enabled: true,
+            independent_cache: true,
+            disable_cache: false,
         };
 
         let tun = ir.tun.map(|t| TunCfg {
@@ -398,6 +404,8 @@ impl From<VpIr> for Config {
         let resource_limits = ResourceLimitsConfig {
             max_connections: ir.services.resource_limits.max_connections,
             max_connections_per_inbound: ir.services.resource_limits.max_connections_per_inbound,
+            memory_bytes: ir.services.resource_limits.memory_bytes,
+            dns_concurrency: ir.services.resource_limits.dns_concurrency,
         };
 
         let knock = ir.security.knock.map(|k| KnockConfig {
@@ -1092,6 +1100,7 @@ fn lower_group_cfg(g: GroupCfg) -> GroupSpec {
         filter: g.filter,
         exclude_filter: g.exclude_filter,
         fallback: g.fallback,
+        default: g.default,
         disable_udp: g.disable_udp.unwrap_or(false),
     }
 }

@@ -1104,6 +1104,10 @@ fn serialize_group(g: &GroupSpec, out: &mut String) {
         out.push_str(&format!("    fallback: \"{}\"\n", escape_str(fb)));
     }
 
+    if let Some(d) = &g.default {
+        out.push_str(&format!("    default: \"{}\"\n", escape_str(d)));
+    }
+
     out.push_str("}\n\n");
 }
 

@@ -990,13 +990,9 @@ impl Drop for Hy2UdpConn {
 impl PacketConn for Hy2UdpConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let pkt_id = self.pkt_id.fetch_add(1, Ordering::Relaxed);
-        let addr = if pkt.dst.ip().is_loopback()
-            || matches!(self.target.host, vp_common::Host::Domain(_))
-        {
-            self.target.to_string()
-        } else {
-            pkt.dst.to_string() // IPv6 带方括号，对端按 host:port 拆分
-        };
+        // 统一目标模型：会话目标是域名时下发域名，避免把 Fake-IP 发往远端；
+        // IPv6 带方括号，对端按 host:port 拆分。
+        let addr = crate::udp_target::effective_udp_dst(&self.target, pkt).to_string();
         let max = self
             .conn
             .max_datagram_size()

@@ -19,7 +19,7 @@ pub mod stream;
 pub mod tunnel;
 pub mod user;
 
-pub use conn_table::{ConnMeta, ConnSnapshot, ConnTable};
+pub use conn_table::{CancelToken, ConnMeta, ConnSnapshot, ConnTable};
 pub use gate::{InboundGate, KnockGate, RrlDecision, UdpRrlLimiter};
 pub use inbound::{Inbound, InboundCtx};
 pub use outbound::{ChainedOutbound, Outbound};
@@ -30,8 +30,9 @@ pub use router::{
 };
 pub use session::{Network, Session};
 pub use sniff::{
-    PeekedStream, parse_http_host, parse_tls_sni, sniff_cache_get, sniff_cache_put, sniff_stream,
+    PeekedStream, SniffProto, parse_http_host, parse_tls_sni, sniff_cache_clear, sniff_cache_get,
+    sniff_cache_put, sniff_stream, sniff_tcp_stream_cached,
 };
-pub use stream::{PacketConn, PacketSend, ProxyStream, UdpPacket};
+pub use stream::{PacketConn, PacketSend, ProxyStream, UdpPacket, effective_udp_dst};
 pub use tunnel::{RelayHook, relay};
 pub use user::{UserAccount, UserManager, UserSnapshot};

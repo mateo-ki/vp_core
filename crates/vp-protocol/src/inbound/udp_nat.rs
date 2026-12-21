@@ -28,6 +28,7 @@ const NAT_SHARDS: usize = 16;
 
 /// 直发句柄计数包装：直发路径的上行数据报绕过 mpsc 中继臂，在此处入账
 struct CountingPacketSend {
+    cancel: vp_core::CancelToken,
     inner: Arc<dyn PacketSend>,
     up: Arc<std::sync::atomic::AtomicU64>,
     stats: Arc<Stats>,
@@ -37,7 +38,11 @@ struct CountingPacketSend {
 impl PacketSend for CountingPacketSend {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let n = pkt.data.len() as u64;
-        let res = self.inner.send(pkt).await;
+        let res = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(vp_common::Error::Other("UDP session closed".into())),
+            result = self.inner.send(pkt) => result,
+        };
         if res.is_ok() {
             self.up.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
             self.stats.add_up(n);
@@ -170,13 +175,7 @@ impl UdpNat {
             .or_else(|| vp_dns::reverse_fake_ip(pkt.dst.ip()))
             .or_else(|| {
                 if matches!(dst_port, 443 | 8443 | 2053 | 2083 | 2087 | 2096) {
-                    // QUIC SNI 嗅探结果短缓存：同目标后续数据报免除重复 HKDF+AES-GCM 解密
-                    if let Some(d) = vp_core::sniff::sniff_cache_get(pkt.dst.ip(), dst_port) {
-                        return Some(d);
-                    }
-                    let d = vp_core::sniff::sniff_quic_sni(&pkt.data)?;
-                    vp_core::sniff::sniff_cache_put(pkt.dst.ip(), dst_port, d.clone());
-                    Some(d)
+                    vp_core::sniff::sniff_quic_sni(&pkt.data)
                 } else {
                     None
                 }
@@ -301,6 +300,7 @@ impl UdpNat {
         // 包一层计数器——直发路径的上行数据报绕过 mpsc 中继臂，在此处入账
         let direct = conn.send_handle().map(|inner| {
             Arc::new(CountingPacketSend {
+                cancel: rc.cancel.clone(),
                 inner,
                 up: rc.up.clone(),
                 stats: stats.clone(),
@@ -323,61 +323,69 @@ impl UdpNat {
         // 判活，drop rx 会让会话在首次扫描即被误删，NAT 表失效后每个上行
         // 报文都重新建连（服务器主动推送的下行随之全部丢失）
         let rx_enabled = direct.is_none();
+        let cancel = rc.cancel.clone();
         tokio::spawn(async move {
-            let mut rx = rx;
-            loop {
-                tokio::select! {
-                    biased;
-                    // 出站 → 客户端 (Full-Cone EIF 端点独立过滤，允许对端/任意对等点回包透传)
-                    res = conn.recv() => {
-                        match res {
-                            Ok(pkt) => {
-                                // RRL 防反射放大检查：超速则丢弃以遏制放大效应
-                                if let Some(ref g) = this.gate {
-                                    match g.check_rrl(client.ip()) {
-                                        vp_core::RrlDecision::Drop => continue,
-                                        vp_core::RrlDecision::Allow | vp_core::RrlDecision::Slip => {}
+            let forward = async {
+                let mut rx = rx;
+                loop {
+                    tokio::select! {
+                        // 出站 → 客户端 (Full-Cone EIF 端点独立过滤，允许对端/任意对等点回包透传)
+                        res = conn.recv() => {
+                            match res {
+                                Ok(pkt) => {
+                                    // RRL 防反射放大检查：超速则丢弃以遏制放大效应
+                                    if let Some(ref g) = this.gate {
+                                        match g.check_rrl(client.ip()) {
+                                            vp_core::RrlDecision::Drop => continue,
+                                            vp_core::RrlDecision::Allow | vp_core::RrlDecision::Slip => {}
+                                        }
                                     }
+                                    if let Some(f) = &reply_formatter {
+                                        let payload = f(pkt.src, &pkt.data);
+                                        if relay.send_to(&payload, client).await.is_err() { continue; }
+                                    } else {
+                                        if relay.send_to(&pkt.data, client).await.is_err() { continue; }
+                                    }
+                                    rc.down.fetch_add(
+                                        pkt.data.len() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    stats.add_down(pkt.data.len() as u64);
                                 }
-                                if let Some(f) = &reply_formatter {
-                                    let payload = f(pkt.src, &pkt.data);
-                                    let _ = relay.send_to(&payload, client).await;
-                                } else {
-                                    let _ = relay.send_to(&pkt.data, client).await;
-                                }
-                                rc.down.fetch_add(
-                                    pkt.data.len() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                stats.add_down(pkt.data.len() as u64);
-                            }
-                            Err(e) => {
-                                tracing::debug!("udp 回包失败: {e}");
-                                break;
-                            }
-                        }
-                    }
-                    // 客户端 → 出站（直发句柄存在时上行已旁路，此臂禁用；
-                    // rx 仍持有以维持 GC 判活，channel 恒空零开销）
-                    out = async { rx.recv().await }, if rx_enabled => {
-                        match out {
-                            Some(pkt) => {
-                                if conn.send(&pkt).await.is_err() {
+                                Err(e) => {
+                                    tracing::debug!("udp 回包失败: {e}");
                                     break;
                                 }
-                                rc.up.fetch_add(
-                                    pkt.data.len() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                stats.add_up(pkt.data.len() as u64);
                             }
-                            None => break,
                         }
+                        // 客户端 → 出站（直发句柄存在时上行已旁路，此臂禁用；
+                        // rx 仍持有以维持 GC 判活，channel 恒空零开销）
+                        out = async { rx.recv().await }, if rx_enabled => {
+                            match out {
+                                Some(pkt) => {
+                                    if conn.send(&pkt).await.is_err() {
+                                        break;
+                                    }
+                                    rc.up.fetch_add(
+                                        pkt.data.len() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    stats.add_up(pkt.data.len() as u64);
+                                }
+                                None => break,
+                            }
+                        }
+                        // 智能双模空闲超时回收
+                        _ = tokio::time::sleep(idle_timeout) => break,
                     }
-                    // 智能双模空闲超时回收
-                    _ = tokio::time::sleep(idle_timeout) => break,
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = forward => {}
             }
+            cancel.cancel();
             debug!("udp 会话回收: {} -> {dst_key}", client);
             this.ctx.conns.remove(rc.id);
             let key = SessionKey {
@@ -396,6 +404,42 @@ impl UdpNat {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn cancel_interrupts_blocked_direct_send_without_accounting() {
+        struct Blocked;
+        #[async_trait::async_trait]
+        impl PacketSend for Blocked {
+            async fn send(&self, _: &UdpPacket) -> Result<()> {
+                std::future::pending().await
+            }
+        }
+        let sender = CountingPacketSend {
+            inner: Arc::new(Blocked),
+            cancel: vp_core::CancelToken::new(),
+            up: Arc::default(),
+            stats: Arc::default(),
+        };
+        let pkt = UdpPacket {
+            src: "127.0.0.1:1000".parse().unwrap(),
+            dst: "127.0.0.1:2000".parse().unwrap(),
+            data: bytes::Bytes::from_static(b"blocked"),
+        };
+        let send = sender.send(&pkt);
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            _ = &mut send => panic!("send completed before cancellation"),
+            _ = tokio::task::yield_now() => sender.cancel.cancel(),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), send)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(sender.stats.snapshot().upload, 0);
+    }
 
     #[test]
     fn test_dual_mode_timeout_constants() {

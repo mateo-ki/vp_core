@@ -21,6 +21,9 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies: [DIRECT]
+  - name: "G/1"
+    type: select
+    proxies: [DIRECT]
 rules: ['MATCH,PROXY']
 "#
     );
@@ -116,6 +119,11 @@ rules: ['MATCH,PROXY']
     .await;
     assert_eq!(resp.0, 200);
     assert!(resp.1.contains("results"));
+
+    // 组名包含斜杠时，%2F 必须保持在单个路径段内
+    let resp = http_get(&ctl_addr, "/proxies/G%2F1", Some("s3cret")).await;
+    assert_eq!(resp.0, 200);
+    assert!(resp.1.contains("G/1"));
 
     // GET /configs 初始模式应为 rule
     let resp = http_get(&ctl_addr, "/configs", Some("s3cret")).await;
@@ -458,6 +466,217 @@ rules:
     assert_eq!(cfg_get2.0, 200);
     assert!(cfg_get2.1.contains("\"restart_required\":true"));
     assert!(cfg_get2.1.contains("dns.listen"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = app;
+}
+
+/// /configs 的健康字段：宿主按需读一次就能判断"内核在跑但数据面不转发"，
+/// 不用持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
+#[tokio::test]
+async fn configs_exposes_lightweight_health_fields() {
+    let ctl_port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let ctl_addr = format!("127.0.0.1:{ctl_port}");
+    let dir = std::env::temp_dir().join(format!("vpcore_health_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg = format!(
+        r#"
+mixed-port: 0
+external-controller: {ctl_addr}
+bind-address: 127.0.0.1
+proxies:
+  - {{name: NodeA, type: trojan, server: 127.0.0.1, port: 1, password: pass}}
+proxy-groups:
+  - {{name: PROXY, type: select, proxies: [NodeA]}}
+rules:
+  - MATCH,PROXY
+"#
+    );
+    let app = App::start(&cfg, vp_config::Format::Yaml, &dir, true)
+        .await
+        .unwrap();
+
+    let (status, body) = http_get(&ctl_addr, "/configs", None).await;
+    assert_eq!(status, 200);
+    // 还没转发过任何字节：last_forward_ms 是 0、idle_seconds 是 null，而不是假装有流量
+    assert!(body.contains("\"last_forward_ms\":0"), "body={body}");
+    assert!(body.contains("\"idle_seconds\":null"), "body={body}");
+    assert!(body.contains("\"active_connections\":0"), "body={body}");
+    // 出口节点跟着当前模式走，不用宿主自己去猜哪个组算主组
+    assert!(body.contains("\"exit_outbound\":\"NodeA\""), "body={body}");
+
+    // 记一笔转发后字段立刻反映"最近还在动"
+    app.stats.add_up(128);
+    let (_, body) = http_get(&ctl_addr, "/configs", None).await;
+    assert!(!body.contains("\"last_forward_ms\":0"), "body={body}");
+    assert!(body.contains("\"idle_seconds\":0"), "body={body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = app;
+}
+
+/// 热重载换代后台刷新任务：旧一代必须被停掉，否则拿着旧规则继续跑，
+/// 还会把旧规则 swap 进刚换上的新 Router。
+#[tokio::test]
+async fn reload_replaces_rule_refresh_generation() {
+    let dir = std::env::temp_dir().join(format!("vpcore_bg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg = r#"
+mixed-port: 0
+proxies: []
+rules: ['MATCH,DIRECT']
+"#;
+    let app = App::start(cfg, vp_config::Format::Yaml, &dir, true)
+        .await
+        .unwrap();
+    assert!(
+        app.background_tasks.is_empty(),
+        "没有 rule-provider 时不该有刷新任务"
+    );
+
+    // 加一个带 url 的 rule-provider（interval > 0 才会起定时任务）。
+    // 起一个本地服务器，否则加载阶段就会因为拉不到内容而整体失败。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let mut lines = BufReader::new(&mut client).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let body = "payload:\n  - '+.example.com'\n";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = client.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let with_provider = format!(
+        r#"
+mixed-port: 0
+proxies: []
+rules: ['MATCH,DIRECT']
+rule-providers:
+  p1:
+    type: http
+    behavior: domain
+    url: http://{addr}/p1
+    path: source-0000000000000000000000000000000000000000000000000000000000000000.rules
+    interval: 3600
+"#
+    );
+    app.reload_with_text(&with_provider)
+        .await
+        .expect("热重载失败会保留旧配置，这里应当成功");
+    let first_gen = app.background_tasks.len();
+    assert_eq!(first_gen, 1, "新生成了 1 个 rule-provider 刷新任务");
+
+    // 再次热重载：旧的一代被 abort，新的一代补上，数量不能累加
+    app.reload_with_text(&with_provider).await.unwrap();
+    assert_eq!(
+        app.background_tasks.len(),
+        1,
+        "重载后旧任务必须换代，不能越积越多"
+    );
+
+    // 新配置里没有 rule-provider：旧任务全部停掉，不再有后台刷新
+    app.reload_with_text(cfg).await.unwrap();
+    assert_eq!(app.background_tasks.len(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = app;
+}
+
+/// proxy-provider 的定时刷新任务不随热重载换代：它只持有 App 弱引用，
+/// 靠 `app.reload()` 应用新节点。热重载时把它一起 abort 掉的话，
+/// 带 proxy-providers 的订阅第一次热重载后就再也不自动更新节点列表了。
+#[tokio::test]
+async fn reload_keeps_proxy_provider_refresh_alive() {
+    let dir = std::env::temp_dir().join(format!("vpcore_proxy_bg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let mut first = String::new();
+                {
+                    let mut lines = BufReader::new(&mut client).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if first.is_empty() {
+                            first = line;
+                        }
+                    }
+                }
+                // 同一个本地服务器按路径分别给 rule-provider 与 proxy-provider 供内容
+                let body = if first.contains("/pp1") {
+                    "proxies:\n  - {name: NodeA, type: socks5, server: 127.0.0.1, port: 1080}\n"
+                } else {
+                    "payload:\n  - '+.example.com'\n"
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = client.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let cfg = format!(
+        r#"
+mixed-port: 0
+proxies: []
+proxy-providers:
+  pp1:
+    type: http
+    url: http://{addr}/pp1
+    path: pp1.yaml
+    interval: 3600
+proxy-groups:
+  - {{name: PROXY, type: select, use: [pp1]}}
+rules: ['MATCH,PROXY']
+rule-providers:
+  p1:
+    type: http
+    behavior: domain
+    url: http://{addr}/p1
+    path: source-0000000000000000000000000000000000000000000000000000000000000000.rules
+    interval: 3600
+"#
+    );
+    let app = App::start(&cfg, vp_config::Format::Yaml, &dir, true)
+        .await
+        .unwrap();
+    assert_eq!(app.background_tasks.rule_refresh_len(), 1);
+    assert_eq!(app.background_tasks.live_proxy_refresh_len(), 1);
+
+    // 热重载换掉 rule-provider 那一代，proxy-provider 的刷新任务必须还在跑
+    app.reload_with_text(&cfg).await.unwrap();
+    assert_eq!(app.background_tasks.rule_refresh_len(), 1);
+    assert_eq!(
+        app.background_tasks.live_proxy_refresh_len(),
+        1,
+        "热重载不能把 proxy-provider 的定时刷新任务一起停掉"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = app;

@@ -34,4 +34,6 @@ pub struct TuningSpec {
 pub struct ResourceLimitsSpec {
     pub max_connections: Option<u32>,
     pub max_connections_per_inbound: Option<u32>,
+    pub memory_bytes: Option<usize>,
+    pub dns_concurrency: Option<u32>,
 }

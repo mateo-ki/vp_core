@@ -181,7 +181,9 @@ impl Outbound for MasqueOutbound {
         Ok(Box::new(IpStackTcpStream::new(up_rx, down_tx)))
     }
 
-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+        // 隧道内栈只能走 IP：域名目标在这里解析一次，绝不把 Fake-IP 塞进隧道
+        let fixed = crate::udp_target::ip_only_session_target(dst).await?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<
             Result<(
                 tokio::sync::mpsc::Receiver<crate::ip_stack::UpMsg>,
@@ -197,7 +199,9 @@ impl Outbound for MasqueOutbound {
             .await
             .map_err(|_| Error::Proto("masque 隧道任务已退出"))??;
         let local_addr = SocketAddr::new(IpAddr::V4(self.core.local_v4), 0);
-        Ok(Box::new(IpStackPacketConn::new(up_rx, down_tx, local_addr)))
+        Ok(Box::new(
+            IpStackPacketConn::new(up_rx, down_tx, local_addr).with_fixed_dst(fixed),
+        ))
     }
 }
 

@@ -586,7 +586,7 @@ const MAX_TTL: u32 = 86400;
 const STALE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
-struct CacheEntry {
+pub struct CacheEntry {
     /// Some = 正缓存答案；None = 负缓存（权威确认域名不存在）
     ips: Option<Arc<Vec<IpAddr>>>,
     at: Instant,
@@ -602,7 +602,7 @@ struct Resolved {
 }
 
 #[derive(Default)]
-struct CacheInner {
+pub struct CacheInner {
     map: HashMap<(String, bool), CacheEntry>,
 }
 
@@ -657,6 +657,9 @@ pub struct Resolver {
     fake_ip: Option<Arc<FakeIpPool>>,
     bootstrap_servers: Vec<SocketAddr>,
     cache: Arc<Mutex<CacheInner>>,
+    /// DNS 缓存开关（Clash `dns.disable-cache` / `dns.cache-enabled`）。
+    /// 关闭时每次都向上游查询，且不写缓存。
+    cache_enabled: bool,
     /// stale-while-revalidate 在途刷新去重集
     refreshing: Arc<Mutex<std::collections::HashSet<(String, bool)>>>,
     /// ECH 配置缓存（域名 → (HTTPS 记录 ech SvcParam 字节, 记录时间)；None=确认无/查询失败）
@@ -700,6 +703,7 @@ impl Resolver {
             fake_ip: None,
             bootstrap_servers: default_bootstrap_servers(),
             cache: Arc::new(Mutex::new(CacheInner::default())),
+            cache_enabled: true,
             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ech_cache: Mutex::new(std::collections::HashMap::new()),
             use_system,
@@ -727,6 +731,7 @@ impl Resolver {
             fake_ip: None,
             bootstrap_servers: default_bootstrap_servers(),
             cache: Arc::new(Mutex::new(CacheInner::default())),
+            cache_enabled: true,
             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ech_cache: Mutex::new(std::collections::HashMap::new()),
             use_system,
@@ -743,6 +748,7 @@ impl Resolver {
             fake_ip: None,
             bootstrap_servers: default_bootstrap_servers(),
             cache: Arc::new(Mutex::new(CacheInner::default())),
+            cache_enabled: true,
             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ech_cache: Mutex::new(std::collections::HashMap::new()),
             use_system: true,
@@ -788,6 +794,29 @@ impl Resolver {
     pub fn with_fake_ip(mut self, fake_ip: Option<Arc<FakeIpPool>>) -> Self {
         self.fake_ip = fake_ip;
         self
+    }
+
+    /// DNS 缓存总开关；关闭后不读也不写缓存。
+    pub fn with_cache_enabled(mut self, enabled: bool) -> Self {
+        self.cache_enabled = enabled;
+        self
+    }
+
+    /// 与另一份解析器共享同一张缓存表（Clash `dns.independent-cache: false`）。
+    ///
+    /// 默认每个 nameserver-policy 子解析器各自持有缓存（独立缓存）。
+    pub fn with_shared_cache(mut self, cache: Arc<Mutex<CacheInner>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// 当前缓存表的句柄；用于让 policy 子解析器共享主解析器的缓存。
+    pub fn cache_arc(&self) -> Arc<Mutex<CacheInner>> {
+        self.cache.clone()
+    }
+
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled
     }
 
     pub fn fake_ip(&self) -> Option<&Arc<FakeIpPool>> {
@@ -882,11 +911,21 @@ impl Resolver {
     }
 
     pub async fn resolve_domain(&self, domain: &str, ipv6: bool) -> Result<Arc<Vec<IpAddr>>> {
+        self.resolve_inner(domain, ipv6, false).await
+    }
+
+    /// A TUN query must never fall back to the OS resolver routed through this TUN.
+    pub async fn resolve_tun(&self, domain: &str, ipv6: bool) -> Result<Arc<Vec<IpAddr>>> {
+        self.resolve_inner(domain, ipv6, true).await
+    }
+
+    async fn resolve_inner(&self, domain: &str, ipv6: bool, tun: bool) -> Result<Arc<Vec<IpAddr>>> {
         if let Some(ips) = self.lookup_hosts(domain, ipv6) {
             return Ok(ips);
         }
         let key = (domain.to_ascii_lowercase(), ipv6);
-        {
+        // 缓存关闭时既不读也不写：用户的设置是"每次都问上游"。
+        if self.cache_enabled {
             let c = self.cache.lock().unwrap();
             if let Some(e) = c.map.get(&key) {
                 let age = e.at.elapsed();
@@ -895,12 +934,19 @@ impl Resolver {
                     return match &e.ips {
                         Some(ips) => Ok(ips.clone()),
                         // 负缓存命中：域名确认不存在，直接快速失败防穿透
+                        None if tun => Err(Error::DnsCode(3)),
                         None => Err(Error::Dns(format!("域名 {domain} 不存在（负缓存）"))),
                     };
                 }
                 // RFC 8767 stale-while-revalidate：刚过期（<60s）先交付旧缓存零延迟建连，
                 // 同时后台静默刷新；刷新失败保留旧值，下次继续 SWR
-                if age < ttl + STALE_WINDOW {
+                // The background shortcut bypasses policy/filter routing and may call
+                // the OS resolver. Revalidate these entries through the full pipeline.
+                if !tun
+                    && self.policies.is_empty()
+                    && self.fallback_filter.is_none()
+                    && age < ttl + STALE_WINDOW
+                {
                     if let Some(ips) = &e.ips {
                         let stale = ips.clone();
                         self.spawn_stale_refresh(key, domain.to_string(), ipv6);
@@ -913,7 +959,7 @@ impl Resolver {
         // 1. Policy 路由检查：nameserver-policy 优先专有分流
         for rule in &self.policies {
             if rule.trie.is_match(domain) || rule.geosite.iter().any(|s| s.matches(domain)) {
-                if let Ok(ips) = Box::pin(rule.resolver.resolve_domain(domain, ipv6)).await {
+                if let Ok(ips) = Box::pin(rule.resolver.resolve_inner(domain, ipv6, tun)).await {
                     if !ips.is_empty() {
                         self.cache_store(key, ips.clone(), MIN_TTL);
                         return Ok(ips);
@@ -944,7 +990,9 @@ impl Resolver {
         }
 
         // 3. 主 DNS 解析
-        let primary_res = if self.servers.is_empty() {
+        let primary_res = if tun && self.servers.is_empty() {
+            Err(Error::DnsCode(2))
+        } else if self.servers.is_empty() {
             Self::system_lookup(domain).await.map(|ips| Resolved {
                 ips: ips.to_vec(),
                 min_ttl: MIN_TTL,
@@ -973,6 +1021,9 @@ impl Resolver {
                     }
                     None => {
                         self.cache_store_negative(key);
+                        if tun {
+                            return Err(Error::DnsCode(3));
+                        }
                         return Err(Error::Dns(format!("域名 {domain} 不存在 (NXDOMAIN)")));
                     }
                 }
@@ -1038,6 +1089,9 @@ impl Resolver {
                             Arc::new(f.ips)
                         }
                         _ => {
+                            if tun {
+                                return Err(e);
+                            }
                             // 主 DNS 与 fallback 均未查得有效 IP，平滑降级系统解析
                             if let Ok(sys_ips) = Self::system_lookup(domain).await {
                                 if !sys_ips.is_empty() {
@@ -1050,6 +1104,8 @@ impl Resolver {
                             }
                         }
                     }
+                } else if tun {
+                    return Err(e);
                 } else if let Ok(sys_ips) = Self::system_lookup(domain).await {
                     if !sys_ips.is_empty() {
                         sys_ips
@@ -1073,7 +1129,7 @@ impl Resolver {
             return Ok(ips);
         }
         let key = (domain.to_ascii_lowercase(), ipv6);
-        {
+        if self.cache_enabled {
             let c = self.cache.lock().unwrap();
             if let Some(e) = c.map.get(&key) {
                 if e.at.elapsed() < Duration::from_secs(e.ttl.max(MIN_TTL) as u64) {
@@ -1117,6 +1173,9 @@ impl Resolver {
     }
 
     fn cache_store(&self, key: (String, bool), ips: Arc<Vec<IpAddr>>, ttl: u32) {
+        if !self.cache_enabled {
+            return;
+        }
         let mut c = self.cache.lock().unwrap();
         evict_cache(&mut c.map, 1);
         // 存储上游真实 TTL（钳制在 [MIN_TTL, MAX_TTL] 区间）
@@ -1132,6 +1191,9 @@ impl Resolver {
 
     /// 负缓存：权威 NXDOMAIN 写入，短 TTL 内同域名查询直接快速失败
     fn cache_store_negative(&self, key: (String, bool)) {
+        if !self.cache_enabled {
+            return;
+        }
         let mut c = self.cache.lock().unwrap();
         evict_cache(&mut c.map, 1);
         c.map.insert(
@@ -1269,7 +1331,7 @@ impl Resolver {
         if servers.len() == 1 {
             return match query_server(&servers[0], domain, qtype, bootstrap).await {
                 Ok(r) if !r.ips.is_empty() || r.nxdomain => Ok(r),
-                Ok(_) => Err(Error::Dns(format!("域名 {domain} 无 {qtype:?} 记录"))),
+                Ok(_) => Err(Error::DnsCode(0)),
                 Err(e) => Err(e),
             };
         }
@@ -1289,12 +1351,8 @@ impl Resolver {
         while let Some(res) = set.join_next().await {
             match res {
                 Ok((idx, Ok(r))) if !r.ips.is_empty() => merged.push((idx, r)),
-                Ok((_, Ok(r))) if r.nxdomain => {
-                    last_err = Some(Error::Dns(format!("域名 {domain} 不存在 (NXDOMAIN)")))
-                }
-                Ok((_, Ok(_))) => {
-                    last_err = Some(Error::Dns(format!("域名 {domain} 无 {qtype:?} 记录")))
-                }
+                Ok((_, Ok(r))) if r.nxdomain => last_err = Some(Error::DnsCode(3)),
+                Ok((_, Ok(_))) => last_err = Some(Error::DnsCode(0)),
                 Ok((_, Err(e))) => last_err = Some(e),
                 Err(e) => last_err = Some(Error::Dns(format!("DNS 任务失败: {e}"))),
             }
@@ -1461,6 +1519,20 @@ pub fn compile_nameserver_policy(
     policy: &std::collections::HashMap<String, serde_yaml::Value>,
     geosite_db: Option<&vp_rule::geosite::GeoSiteDb>,
 ) -> Vec<PolicyRule> {
+    compile_nameserver_policy_with(policy, geosite_db, None, true)
+}
+
+/// 带缓存策略的 nameserver-policy 编译。
+///
+/// - `shared_cache`：`Some` 时所有 policy 子解析器共用这张缓存表
+///   （Clash `dns.independent-cache: false`）；`None` 时各自独立。
+/// - `cache_enabled`：缓存总开关，关闭后子解析器同样不读不写缓存。
+pub fn compile_nameserver_policy_with(
+    policy: &std::collections::HashMap<String, serde_yaml::Value>,
+    geosite_db: Option<&vp_rule::geosite::GeoSiteDb>,
+    shared_cache: Option<Arc<Mutex<CacheInner>>>,
+    cache_enabled: bool,
+) -> Vec<PolicyRule> {
     let mut rules = Vec::new();
     for (key, val) in policy {
         let server_strs: Vec<String> = match val {
@@ -1477,7 +1549,11 @@ pub fn compile_nameserver_policy(
         if server_strs.is_empty() {
             continue;
         }
-        let resolver = Arc::new(Resolver::new(server_strs));
+        let mut resolver = Resolver::new(server_strs).with_cache_enabled(cache_enabled);
+        if let Some(cache) = &shared_cache {
+            resolver = resolver.with_shared_cache(cache.clone());
+        }
+        let resolver = Arc::new(resolver);
         let mut trie = vp_rule::domain::DomainTrie::new();
         let mut geosite_list = Vec::new();
 
@@ -1570,7 +1646,7 @@ async fn query_server(
             });
         }
         if msg.rcode != 0 {
-            return Err(Error::Dns(format!("DNS 错误码 {}", msg.rcode)));
+            return Err(Error::DnsCode(msg.rcode as u8));
         }
         let ips = wire::extract_ips(&msg, qtype.code());
         if !ips.is_empty() {
@@ -2074,6 +2150,54 @@ mod tests {
         assert_eq!(resolve_windows_interface_index("no-such-nic-xyz"), None);
     }
 
+    /// DNS 缓存开关与独立缓存开关：以前内核恒开缓存且每个 policy 子解析器
+    /// 各自一张表，UI 上的两个开关改不了任何东西。
+    #[test]
+    fn cache_switch_and_shared_cache() {
+        // 关闭缓存：不写也不读
+        let disabled = Resolver::new(vec![]).with_cache_enabled(false);
+        assert!(!disabled.cache_enabled());
+        disabled.cache_store(("example.com".into(), false), Arc::new(vec![]), 60);
+        disabled.cache_store_negative(("nope.example".into(), false));
+        assert_eq!(
+            disabled.cache_arc().lock().unwrap().map.len(),
+            0,
+            "关闭后不得写缓存"
+        );
+
+        let enabled = Resolver::new(vec![]);
+        assert!(enabled.cache_enabled());
+        enabled.cache_store(
+            ("example.com".into(), false),
+            Arc::new(vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))]),
+            60,
+        );
+        assert_eq!(enabled.cache_arc().lock().unwrap().map.len(), 1);
+
+        // independent-cache=false：policy 子解析器与主解析器共用同一张表
+        let mut policy = std::collections::HashMap::new();
+        policy.insert(
+            "geosite:cn".to_string(),
+            serde_yaml::Value::String("223.5.5.5".into()),
+        );
+        let alone = compile_nameserver_policy_with(&policy, None, None, true);
+        assert_eq!(alone.len(), 1);
+        assert!(
+            !Arc::ptr_eq(&alone[0].resolver.cache_arc(), &enabled.cache_arc()),
+            "独立缓存下各解析器持有自己的表"
+        );
+
+        let shared = compile_nameserver_policy_with(&policy, None, Some(enabled.cache_arc()), true);
+        assert!(
+            Arc::ptr_eq(&shared[0].resolver.cache_arc(), &enabled.cache_arc()),
+            "非独立缓存下应与主解析器共用同一张表"
+        );
+
+        // 缓存关闭时子解析器也一起关闭
+        let off = compile_nameserver_policy_with(&policy, None, None, false);
+        assert!(!off[0].resolver.cache_enabled());
+    }
+
     #[test]
     fn server_parsing() {
         assert_eq!(
@@ -2337,6 +2461,8 @@ mod tests {
             None,
         );
 
+        let tun = resolver.resolve_tun("tun.google.com", false).await.unwrap();
+        assert_eq!(tun[0].to_string(), "8.8.8.8");
         // 匹配 policy 的域名解析到 8.8.8.8
         let google_ips = resolver
             .resolve_domain("www.google.com", false)
@@ -2370,6 +2496,11 @@ mod tests {
             Some(filter),
         );
 
+        let tun = resolver
+            .resolve_tun("tun.twitter.com", false)
+            .await
+            .unwrap();
+        assert_eq!(tun[0].to_string(), "1.1.1.1");
         // 命中 fallback-filter domain 的域名直接走 fallback
         let twitter_ips = resolver
             .resolve_domain("api.twitter.com", false)

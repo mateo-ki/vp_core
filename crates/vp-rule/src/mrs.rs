@@ -10,6 +10,8 @@
 //!   - Domain: Version 1 + leaves uint64 数组 + labelBitmap uint64 数组 + labels 字节序列 (Succinct Trie)
 //!   - IPCIDR: Version 1 + 范围总数 int64 + (16 字节 From, 16 字节 To) IP 范围数组
 
+use std::sync::Arc;
+
 use crate::domain::DomainTrie;
 use crate::ipset::IpIntervalSetBuilder;
 use crate::provider::{DomainSet, ProviderPayload};
@@ -100,7 +102,7 @@ pub fn parse_mrs(data: &[u8]) -> Result<ProviderPayload, String> {
             for s in suffixes {
                 trie.insert_suffix_all(&s);
             }
-            Ok(ProviderPayload::Domain(Box::new(DomainSet {
+            Ok(ProviderPayload::Domain(Arc::new(DomainSet {
                 trie,
                 keywords: Vec::new(),
             })))
@@ -108,7 +110,7 @@ pub fn parse_mrs(data: &[u8]) -> Result<ProviderPayload, String> {
         MrsBehavior::IpCidr => {
             let mut builder = IpIntervalSetBuilder::new();
             parse_ipcidr_set_bin(payload, &mut builder)?;
-            Ok(ProviderPayload::Ip(Box::new(builder.build())))
+            Ok(ProviderPayload::Ip(Arc::new(builder.build())))
         }
         MrsBehavior::Classical => {
             // 对齐 mihomo 官方：暂无 classical mrs，若有则报错提示
@@ -190,7 +192,7 @@ fn parse_domain_set_bin(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Strin
     let labels = &data[cursor..cursor + labels_count];
 
     // 从 Succinct Trie 提取出所有域名
-    let keys = dump_succinct_keys(&leaves, &label_bitmap, labels);
+    let keys = checked_succinct_keys(&leaves, &label_bitmap, labels)?;
     let mut exact_domains = Vec::new();
     let mut suffix_domains = Vec::new();
 
@@ -262,69 +264,59 @@ fn parse_ipcidr_set_bin(data: &[u8], builder: &mut IpIntervalSetBuilder) -> Resu
 
 /// 从 Succinct Trie 的位图中提取所有有效键
 pub fn dump_succinct_keys(leaves: &[u64], label_bitmap: &[u64], labels: &[u8]) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current_key = Vec::new();
-    traverse_succinct(
-        leaves,
-        label_bitmap,
-        labels,
-        0,
-        0,
-        &mut current_key,
-        &mut result,
-        0,
-    );
-    result
+    checked_succinct_keys(leaves, label_bitmap, labels).unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn traverse_succinct(
+pub(crate) fn checked_succinct_keys(
     leaves: &[u64],
     label_bitmap: &[u64],
     labels: &[u8],
-    node_id: usize,
-    mut bm_idx: usize,
-    current_key: &mut Vec<u8>,
+) -> Result<Vec<String>, String> {
+    // LOUDS stores one zero per outgoing edge and a one after each node.
+    // Index each node's range of labels once. The child of edge i is node i+1.
+    // Repeated prefix scans for rank/select make large SRS/MRS files quadratic.
+    let mut starts = Vec::with_capacity(labels.len().min(label_bitmap.len() * 64) + 2);
+    starts.push(0);
+    for (word_index, &word) in label_bitmap.iter().enumerate() {
+        let mut ends = word;
+        while ends != 0 {
+            let bit = word_index * 64 + ends.trailing_zeros() as usize;
+            let edge = bit - (starts.len() - 1);
+            if edge > labels.len() || starts.len() > labels.len() + 1 {
+                return Err("Invalid domain trie bitmap".into());
+            }
+            starts.push(edge);
+            ends &= ends - 1;
+        }
+    }
+    if starts.len() != labels.len() + 2 || starts.last() != Some(&labels.len()) {
+        return Err("Invalid domain trie bitmap".into());
+    }
+    let mut result = Vec::new();
+    traverse_succinct(leaves, &starts, labels, 0, &mut Vec::new(), &mut result);
+    Ok(result)
+}
+
+fn traverse_succinct(
+    leaves: &[u64],
+    starts: &[usize],
+    labels: &[u8],
+    node: usize,
+    key: &mut Vec<u8>,
     result: &mut Vec<String>,
-    depth: usize,
 ) {
-    if depth > 256 {
-        return; // 防止异常环路
+    if key.len() > 256 {
+        return;
     }
-
-    if get_bit(leaves, node_id) {
-        if let Ok(s) = std::str::from_utf8(current_key) {
-            result.push(s.to_string());
+    if get_bit(leaves, node) {
+        if let Ok(s) = std::str::from_utf8(key) {
+            result.push(s.to_owned());
         }
     }
-
-    loop {
-        if get_bit(label_bitmap, bm_idx) {
-            return;
-        }
-        if bm_idx < node_id || (bm_idx - node_id) >= labels.len() {
-            return;
-        }
-        let next_label = labels[bm_idx - node_id];
-        current_key.push(next_label);
-        let next_node_id = count_zeros(label_bitmap, bm_idx + 1);
-        let next_bm_idx = if next_node_id == 0 {
-            0
-        } else {
-            select_ith_one(label_bitmap, next_node_id - 1) + 1
-        };
-        traverse_succinct(
-            leaves,
-            label_bitmap,
-            labels,
-            next_node_id,
-            next_bm_idx,
-            current_key,
-            result,
-            depth + 1,
-        );
-        current_key.pop();
-        bm_idx += 1;
+    for edge in starts[node]..starts[node + 1] {
+        key.push(labels[edge]);
+        traverse_succinct(leaves, starts, labels, edge + 1, key, result);
+        key.pop();
     }
 }
 
@@ -387,6 +379,31 @@ pub fn select_ith_one(bm: &[u64], target_one: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_keys_preserve_prefixes_branches_and_order() {
+        // root -> a,b; a -> x,y; b -> z. Both a and its children are keys.
+        let bitmap = [0b11110100100];
+        assert_eq!(
+            dump_succinct_keys(&[0b111010], &bitmap, b"abxyz"),
+            ["a", "ax", "ay", "bz"]
+        );
+        assert!(checked_succinct_keys(&[2], &[0], b"a").is_err());
+        assert!(checked_succinct_keys(&[2], &[0b10], b"a").is_err());
+    }
+
+    #[test]
+    fn indexed_keys_cross_word_boundaries() {
+        // A chain with 100 edges crosses several label and leaf words.
+        let mut bitmap = [0u64; 4];
+        for i in (1..200).step_by(2).chain(std::iter::once(200)) {
+            bitmap[i / 64] |= 1u64 << (i % 64);
+        }
+        assert_eq!(
+            dump_succinct_keys(&[1 << 63, 1 | (1 << 36)], &bitmap, &[b'a'; 100]),
+            ["a".repeat(63), "a".repeat(64), "a".repeat(100)]
+        );
+    }
 
     #[test]
     fn test_count_zeros_and_select() {

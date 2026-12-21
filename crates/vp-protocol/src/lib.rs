@@ -35,6 +35,7 @@ pub mod tproxy;
 pub mod trojan;
 pub mod tuic;
 pub mod udp_out;
+pub mod udp_target;
 pub mod uot;
 #[cfg(feature = "vless")]
 pub mod vless;

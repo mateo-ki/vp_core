@@ -13,22 +13,39 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use crate::stream::ProxyStream;
 
 // ---------------------------------------------------------------------------
-// 嗅探结果短缓存：浏览器对同一目标并发建连（6 连接 / 资源分片）极为常见，
-// 缓存 (dst ip, port) -> 域名 让后续连接免除重复的 30ms 嗅探等待
+// 嗅探结果短缓存：只在"本次连接没嗅到域名"时兜底使用。
+//
+// 这里曾经用 (dst ip, port) 直接命中就跳过嗅探 —— 共享 IP（CDN / 大厂多域名同 IP）
+// 场景下会把上一个连接嗅到的域名套到新连接上，造成分流错误。
+// 现在的规则：
+//   - 每次连接都先自己嗅探，嗅到的域名永远优先；
+//   - 只有本次嗅探拿不到域名（客户端未在窗口内发言）时，才回落到缓存；
+//   - 缓存按 (传输层, ip, port) 分开，TCP 与 QUIC 互不串用；
+//   - 网络切换 / DNS 刷新时整表清空，旧网络下的结论不再复用。
 // ---------------------------------------------------------------------------
+
+/// 嗅探结果所属传输层：TCP 的 SNI/HTTP Host 与 QUIC 的 SNI 来源不同，
+/// 同一 (ip, port) 上的 TCP 与 UDP 结论不能互相顶替。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SniffProto {
+    Tcp,
+    Udp,
+}
 
 const SNIFF_CACHE_TTL: Duration = Duration::from_secs(60);
 const SNIFF_CACHE_CAP: usize = 4096;
 
-/// (目标 ip, port) -> (嗅探域名, 记录时间)
-type SniffCacheMap = HashMap<(IpAddr, u16), (String, Instant)>;
+/// (传输层, 目标 ip, port) -> (嗅探域名, 记录时间)
+type SniffCacheMap = HashMap<(SniffProto, IpAddr, u16), (String, Instant)>;
 
 static SNIFF_CACHE: std::sync::OnceLock<Mutex<SniffCacheMap>> = std::sync::OnceLock::new();
 
-/// 查询嗅探结果缓存（未过期命中返回域名）
-pub fn sniff_cache_get(ip: IpAddr, port: u16) -> Option<String> {
+/// 查询嗅探结果缓存（未过期命中返回域名）。
+///
+/// 仅作为"本次没嗅到域名"时的兜底，绝不能用来跳过嗅探本身。
+pub fn sniff_cache_get(proto: SniffProto, ip: IpAddr, port: u16) -> Option<String> {
     let m = SNIFF_CACHE.get_or_init(Default::default).lock().unwrap();
-    let (domain, at) = m.get(&(ip, port))?;
+    let (domain, at) = m.get(&(proto, ip, port))?;
     if at.elapsed() < SNIFF_CACHE_TTL {
         Some(domain.clone())
     } else {
@@ -37,7 +54,7 @@ pub fn sniff_cache_get(ip: IpAddr, port: u16) -> Option<String> {
 }
 
 /// 写入嗅探结果；容量触顶时先清理过期条目，仍满则整表清空（短 TTL 下代价可控）
-pub fn sniff_cache_put(ip: IpAddr, port: u16, domain: String) {
+pub fn sniff_cache_put(proto: SniffProto, ip: IpAddr, port: u16, domain: String) {
     let mut m = SNIFF_CACHE.get_or_init(Default::default).lock().unwrap();
     if m.len() >= SNIFF_CACHE_CAP {
         let now = std::time::Instant::now();
@@ -47,7 +64,14 @@ pub fn sniff_cache_put(ip: IpAddr, port: u16, domain: String) {
             m.clear();
         }
     }
-    m.insert((ip, port), (domain, std::time::Instant::now()));
+    m.insert((proto, ip, port), (domain, std::time::Instant::now()));
+}
+
+/// 清空嗅探缓存：网络切换、DNS 刷新、配置热重载后旧结论不再成立。
+pub fn sniff_cache_clear() {
+    if let Some(m) = SNIFF_CACHE.get() {
+        m.lock().unwrap().clear();
+    }
 }
 
 /// 带有预读缓冲区的包装流：
@@ -486,6 +510,20 @@ pub fn parse_http_host(buf: &[u8]) -> Option<String> {
 /// 异步窥探流首包：读取至多 4KB 数据并在限定超时时间内解析 SNI / Host；
 /// 扩容至 4KB 可无损容纳现代 Chrome 124+ 携带后量子（Post-Quantum Kyber / ML-KEM-768）与 ECH 的膨胀 ClientHello。
 /// 无论是否匹配成功，均返回还原后的无损 `Box<dyn ProxyStream>`。
+/// 共享 IP 上其他连接的域名不能作为当前连接目标。保留原 API 返回结构。
+pub async fn sniff_tcp_stream_cached(
+    stream: Box<dyn ProxyStream>,
+    dst_ip: IpAddr,
+    dst_port: u16,
+) -> (Option<String>, bool, Box<dyn ProxyStream>) {
+    let (sniffed, peeked) = sniff_stream(stream, Duration::from_millis(30)).await;
+    if let Some(domain) = sniffed {
+        sniff_cache_put(SniffProto::Tcp, dst_ip, dst_port, domain.clone());
+        return (Some(domain), false, peeked);
+    }
+    (None, false, peeked)
+}
+
 pub async fn sniff_stream(
     mut stream: Box<dyn ProxyStream>,
     timeout: Duration,
@@ -505,6 +543,49 @@ pub async fn sniff_stream(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 回归：共享 IP 下不能复用别的连接嗅到的域名，TCP / UDP 各存一份。
+    #[tokio::test]
+    async fn sniff_cache_is_per_proto_and_never_skips_sniffing() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        sniff_cache_clear();
+        sniff_cache_put(SniffProto::Tcp, ip, 443, "first.example".into());
+
+        // 本次连接嗅到别的域名 → 以本次结果为准，并更新缓存
+        let (client, server) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            let mut client = client;
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: second.example\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let (domain, from_cache, _peeked) =
+            sniff_tcp_stream_cached(Box::new(server), ip, 443).await;
+        writer.await.unwrap();
+        assert_eq!(domain.as_deref(), Some("second.example"));
+        assert!(!from_cache, "嗅到域名时不能标成缓存兜底");
+        assert_eq!(
+            sniff_cache_get(SniffProto::Tcp, ip, 443).as_deref(),
+            Some("second.example")
+        );
+
+        // TCP 的结论不能给 QUIC 用
+        assert_eq!(sniff_cache_get(SniffProto::Udp, ip, 443), None);
+
+        // 当前连接未发言，不能复用共享 IP 的其他域名
+        let (client, server) = tokio::io::duplex(4096);
+        let (domain, from_cache, _peeked) =
+            sniff_tcp_stream_cached(Box::new(server), ip, 443).await;
+        assert!(domain.is_none());
+        assert!(!from_cache);
+        drop(client);
+
+        // 清理后不再兜底
+        sniff_cache_clear();
+        assert_eq!(sniff_cache_get(SniffProto::Tcp, ip, 443), None);
+        assert_eq!(sniff_cache_get(SniffProto::Udp, ip, 443), None);
+    }
 
     #[test]
     fn test_parse_http_host() {

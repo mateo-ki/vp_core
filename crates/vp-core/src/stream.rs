@@ -84,6 +84,27 @@ pub struct UdpPacket {
     pub data: Bytes,
 }
 
+/// 数据报的实际转发目标（`PacketConn::send` 用）。
+///
+/// 优先级：
+/// 1. 会话目标本身是域名（TUN Fake-IP 反查、嗅探还原、SOCKS5 域名请求）——
+///    直接交域名给远端解析，绝不把 198.18.x.x 这类只在本机有意义的地址发出去；
+/// 2. 数据报自带的是占位地址（0.0.0.0 / 回环）且会话目标是具体 IP —— 用会话目标；
+/// 3. 其余情况（多点目标协议、packetaddr 全锥形）沿用数据报自己的目标 IP。
+pub fn effective_udp_dst(target: &vp_common::DstAddr, pkt: &UdpPacket) -> vp_common::DstAddr {
+    use vp_common::{DstAddr, Host};
+    match &target.host {
+        Host::Domain(_) => target.clone(),
+        Host::Ip(t) => {
+            if pkt.dst.ip().is_unspecified() || (pkt.dst.ip().is_loopback() && !t.is_loopback()) {
+                target.clone()
+            } else {
+                DstAddr::ip(pkt.dst.ip(), pkt.dst.port())
+            }
+        }
+    }
+}
+
 /// UDP 型会话连接
 #[async_trait::async_trait]
 pub trait PacketConn: Send {

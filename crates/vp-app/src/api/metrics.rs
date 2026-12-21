@@ -62,6 +62,101 @@ pub(crate) async fn handle_metrics(stream: &mut tokio::net::TcpStream, st: &ApiS
         pool.pool_misses
     ));
 
+    // 连接资源预算：TCP/UDP/DNS 共享的内存额度与超限拒绝计数
+    let budget = vp_common::budget::snapshot();
+    out.push_str("# HELP vpcore_budget_used_bytes Connection memory budget in use\n");
+    out.push_str("# TYPE vpcore_budget_used_bytes gauge\n");
+    out.push_str(&format!(
+        "vpcore_budget_used_bytes {}\n\n",
+        budget.used_bytes
+    ));
+
+    out.push_str(
+        "# HELP vpcore_budget_total_bytes Connection memory budget limit (0 = unlimited)\n",
+    );
+    out.push_str("# TYPE vpcore_budget_total_bytes gauge\n");
+    out.push_str(&format!(
+        "vpcore_budget_total_bytes {}\n\n",
+        budget.total_bytes
+    ));
+
+    out.push_str("# HELP vpcore_budget_bytes Connection memory budget in use by kind\n");
+    out.push_str("# TYPE vpcore_budget_bytes gauge\n");
+    out.push_str(&format!(
+        "vpcore_budget_bytes{{kind=\"tcp\"}} {}\n",
+        budget.tcp_bytes
+    ));
+    out.push_str(&format!(
+        "vpcore_budget_bytes{{kind=\"udp\"}} {}\n",
+        budget.udp_bytes
+    ));
+    out.push_str(&format!(
+        "vpcore_budget_bytes{{kind=\"dns\"}} {}\n\n",
+        budget.dns_bytes
+    ));
+
+    out.push_str(
+        "# HELP vpcore_budget_rejected_total Requests rejected by connection memory budget\n",
+    );
+    out.push_str("# TYPE vpcore_budget_rejected_total counter\n");
+    out.push_str(&format!(
+        "vpcore_budget_rejected_total {}\n\n",
+        budget.rejected
+    ));
+
+    // UDP 数据报接收缓冲池
+    let udp_pool = vp_common::udp_pool_stats();
+    out.push_str(
+        "# HELP vpcore_udp_bufpool_active_buffers UDP datagram buffers currently in use\n",
+    );
+    out.push_str("# TYPE vpcore_udp_bufpool_active_buffers gauge\n");
+    out.push_str(&format!(
+        "vpcore_udp_bufpool_active_buffers {}\n\n",
+        udp_pool.active
+    ));
+
+    out.push_str("# HELP vpcore_udp_bufpool_hits_total UDP datagram buffer pool hits\n");
+    out.push_str("# TYPE vpcore_udp_bufpool_hits_total counter\n");
+    out.push_str(&format!(
+        "vpcore_udp_bufpool_hits_total {}\n\n",
+        udp_pool.hits
+    ));
+
+    out.push_str("# HELP vpcore_udp_bufpool_misses_total UDP datagram buffer pool misses\n");
+    out.push_str("# TYPE vpcore_udp_bufpool_misses_total counter\n");
+    out.push_str(&format!(
+        "vpcore_udp_bufpool_misses_total {}\n\n",
+        udp_pool.misses
+    ));
+
+    // DNS 查询并发与合并
+    let dns = vp_tun::dns_metrics();
+    out.push_str(&format!("vpcore_dns_rejected_total {}\n", dns.rejected));
+    out.push_str("# HELP vpcore_dns_queries_total DNS queries handled by the TUN hijack\n");
+    out.push_str("# TYPE vpcore_dns_queries_total counter\n");
+    out.push_str(&format!("vpcore_dns_queries_total {}\n\n", dns.queries));
+
+    out.push_str("# HELP vpcore_dns_inflight DNS queries currently occupying a concurrency slot\n");
+    out.push_str("# TYPE vpcore_dns_inflight gauge\n");
+    out.push_str(&format!("vpcore_dns_inflight {}\n\n", dns.inflight));
+
+    out.push_str("# HELP vpcore_dns_coalesced_total DNS queries merged onto an in-flight lookup\n");
+    out.push_str("# TYPE vpcore_dns_coalesced_total counter\n");
+    out.push_str(&format!("vpcore_dns_coalesced_total {}\n\n", dns.coalesced));
+
+    out.push_str("# HELP vpcore_dns_timeouts_total DNS queries that timed out\n");
+    out.push_str("# TYPE vpcore_dns_timeouts_total counter\n");
+    out.push_str(&format!("vpcore_dns_timeouts_total {}\n\n", dns.timeouts));
+
+    out.push_str(
+        "# HELP vpcore_dns_fail_cache_hits_total DNS queries served from the short failure cache\n",
+    );
+    out.push_str("# TYPE vpcore_dns_fail_cache_hits_total counter\n");
+    out.push_str(&format!(
+        "vpcore_dns_fail_cache_hits_total {}\n\n",
+        dns.fail_cache_hits
+    ));
+
     let users = st.user_manager.all_users();
     if !users.is_empty() {
         out.push_str("# HELP vpcore_user_upload_bytes_total Uploaded bytes by user\n");

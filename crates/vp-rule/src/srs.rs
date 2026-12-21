@@ -15,9 +15,11 @@ use std::io::Read;
 use flate2::read::ZlibDecoder;
 
 pub use crate::consts::*;
+use std::sync::Arc;
+
 use crate::domain::DomainTrie;
 use crate::ipset::IpIntervalSetBuilder;
-use crate::mrs::dump_succinct_keys;
+use crate::mrs::checked_succinct_keys;
 use crate::provider::{DomainSet, ProviderPayload};
 
 /// 解析 sing-box SRS 二进制规则集
@@ -90,9 +92,9 @@ pub fn parse_srs(data: &[u8]) -> Result<ProviderPayload, String> {
 
     // 根据提取到的特征返回对应 Payload
     if has_ip && !has_domain {
-        Ok(ProviderPayload::Ip(Box::new(ip_builder.build())))
+        Ok(ProviderPayload::Ip(Arc::new(ip_builder.build())))
     } else {
-        Ok(ProviderPayload::Domain(Box::new(DomainSet {
+        Ok(ProviderPayload::Domain(Arc::new(DomainSet {
             trie,
             keywords,
         })))
@@ -184,7 +186,7 @@ fn parse_srs_succinct_set(r: &mut CursorReader) -> Result<(Vec<String>, Vec<Stri
     let labels_count = r.read_uvarint()? as usize;
     let labels = r.read_bytes(labels_count)?;
 
-    let raw_keys = dump_succinct_keys(&leaves, &label_bitmap, labels);
+    let raw_keys = checked_succinct_keys(&leaves, &label_bitmap, labels)?;
     let mut exacts = Vec::new();
     let mut suffixes = Vec::new();
 

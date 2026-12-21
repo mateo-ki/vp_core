@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinHandle;
 use vp_common::{Stats, get_buf};
 
-use crate::conn_table::{ConnMeta, ConnTable};
+use crate::conn_table::{CancelToken, ConnMeta, ConnTable};
 use crate::rate_limit::{BandwidthLimiter, BrutalPacer, TokenBucket};
 #[cfg(target_os = "linux")]
 use crate::splice;
@@ -38,12 +38,17 @@ struct RelayGuard {
     id: Option<u64>,
     stats: Option<Arc<Stats>>,
     user: Option<Arc<UserAccount>>,
+    cancel: Option<CancelToken>,
     t1: Option<tokio::task::AbortHandle>,
     t2: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for RelayGuard {
     fn drop(&mut self) {
+        // 转发任务退出即触发取消，任何挂在同一连接上的子任务都随之收尾。
+        if let Some(c) = self.cancel.take() {
+            c.cancel();
+        }
         if let Some(h) = self.t1.take() {
             h.abort();
         }
@@ -93,42 +98,43 @@ async fn drain_side(
     true
 }
 
-/// 读侧实时计数适配器：包装一端流，每读到字节立刻 `fetch_add` 入账。
-/// 供无 QoS 快速路径使用 —— `copy_bidirectional` 期间连接表快照即可看到
-/// 实时 per-conn 流量，出错中断时也已入账（copy_bidirectional 出错不回传字节数）。
-struct CountRead<'a, S: ?Sized> {
+/// Count bytes accepted by the destination. Reads may run ahead when a
+/// tunnel is backpressured, and a cancelled relay may never return totals.
+struct CountWrite<'a, S: ?Sized> {
     inner: &'a mut S,
-    counter: Arc<AtomicU64>,
+    counter: &'a AtomicU64,
+    global: Option<(&'a Stats, bool)>,
 }
 
-impl<S: AsyncRead + ?Sized + Unpin> AsyncRead for CountRead<'_, S> {
+impl<S: AsyncRead + ?Sized + Unpin> AsyncRead for CountWrite<'_, S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         rb: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let before = rb.filled().len();
-        match Pin::new(&mut *this.inner).poll_read(cx, rb) {
-            Poll::Ready(Ok(())) => {
-                let n = rb.filled().len() - before;
-                if n > 0 {
-                    this.counter.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
+        Pin::new(&mut *self.get_mut().inner).poll_read(cx, rb)
     }
 }
 
-impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountRead<'_, S> {
+impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountWrite<'_, S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        let result = Pin::new(&mut *this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = result {
+            this.counter.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some((stats, download)) = this.global {
+                if download {
+                    stats.add_down(n as u64);
+                } else {
+                    stats.add_up(n as u64);
+                }
+            }
+        }
+        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -137,6 +143,53 @@ impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountRead<'_, S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+// Flush buffered transports when reads stall. Each direction keeps its own
+// half-close and can resize only between completed writes.
+async fn adaptive_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    mut writer: W,
+    download: bool,
+) -> io::Result<()> {
+    let mut buf = vp_common::budget::RelayBuffer::new(download)
+        .ok_or_else(|| io::Error::other("TCP buffer budget exhausted"))?;
+    let initial = buf.data.len();
+    let mut dirty = false;
+    loop {
+        let expanded = buf.data.len() > initial;
+        let read = poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut buf.data);
+            match Pin::new(&mut reader).poll_read(cx, &mut rb) {
+                Poll::Ready(r) => Poll::Ready(r.map(|_| rb.filled().len())),
+                Poll::Pending => {
+                    if dirty {
+                        std::task::ready!(Pin::new(&mut writer).poll_flush(cx))?;
+                        dirty = false;
+                    }
+                    Poll::Pending
+                }
+            }
+        });
+        let n = if expanded {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
+                Ok(n) => n?,
+                Err(_) => {
+                    buf.observe(0);
+                    continue;
+                }
+            }
+        } else {
+            read.await?
+        };
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        writer.write_all(&buf.data[..n]).await?;
+        dirty = true;
+        buf.observe(n);
+        tokio::task::consume_budget().await;
     }
 }
 
@@ -175,6 +228,10 @@ pub async fn relay(
                         }
                         _ => None,
                     };
+                    let cancel = registered
+                        .as_ref()
+                        .map(|rc| rc.cancel.clone())
+                        .unwrap_or_default();
                     let splice_guard = RelayGuard {
                         table: hook.table.clone(),
                         id: registered.as_ref().map(|rc| rc.id),
@@ -184,11 +241,19 @@ pub async fn relay(
                             None
                         },
                         user: hook.user.clone(),
+                        cancel: Some(cancel.clone()),
                         t1: None,
                         t2: None,
                     };
-                    match splice::relay_pair(a, b, hook.stats.clone()).await {
-                        Ok((up, down)) => {
+                    // `None` = 被取消（cancel 信号），`Some(Err)` = splice 本身失败。
+                    // 取消必须直接返回：落回通用泵会让刚被关掉的连接重新开始传输。
+                    let spliced = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        r = splice::relay_pair(a, b, hook.stats.clone()) => Some(r),
+                    };
+                    match spliced {
+                        Some(Ok((up, down))) => {
                             // 终值写回连接表条目（条目随守卫移除，但保持计数语义一致）
                             if let Some(rc) = &registered {
                                 rc.up.store(up, Ordering::Relaxed);
@@ -197,7 +262,11 @@ pub async fn relay(
                             drop(splice_guard);
                             return (up + pre_up, down + pre_down);
                         }
-                        Err(_) => {
+                        None => {
+                            drop(splice_guard);
+                            return (pre_up, pre_down);
+                        }
+                        Some(Err(_)) => {
                             drop(splice_guard);
                             // 落回下方通用泵
                         }
@@ -235,9 +304,13 @@ pub async fn relay(
     };
 
     // 无 QoS 限速 / Brutal / 用户配额时，走单任务双向直通快速路径：
-    // 消除 2 次 tokio::spawn 与 BiLock 互斥锁开销，CPU 占用与调度损耗降至极致
+    // 两个方向在同一任务内推进，取消时一起释放。
     let has_qos = hook.limiter.is_some() || hook.user.is_some() || hook.brutal.is_some();
     if !has_qos {
+        let cancel = registered
+            .as_ref()
+            .map(|rc| rc.cancel.clone())
+            .unwrap_or_default();
         let guard = RelayGuard {
             table: hook.table.clone(),
             id,
@@ -247,47 +320,32 @@ pub async fn relay(
                 None
             },
             user: None,
+            cancel: Some(cancel.clone()),
             t1: None,
             t2: None,
         };
-        // 非对称自适应缓冲：代理流量 95%+ 为下行（视频/网页/文件），上行多为 ACK/头/按键；
-        // 上行 32KB（仍是 tokio 默认 8KB 的 4 倍）+ 下行 128KB，单连接缓冲内存 256KB → 160KB（省 37.5%），
-        // 等量内存可多承载约 60% 并发连接。下行 128KB 与缓冲池块尺寸对齐。
-        const UP_BUF_SIZE: usize = 32 * 1024;
-        const DOWN_BUF_SIZE: usize = 128 * 1024;
-        // 读侧实时计数：每读到字节立刻入账，连接存活期间 /connections 快照就能看到
-        // 实时 per-conn 流量（此前只在连接结束时 store 一次，而 RelayGuard 随即删条目，
-        // 计数对外永远为 0 —— GUI 三个流量统计页全 0 的根因）。
-        let mut up_src = CountRead {
+        // Writes to the client are downloads, writes to the remote are uploads.
+        let client = CountWrite {
             inner: &mut left,
-            counter: up.clone(),
+            counter: &down,
+            global: hook.stats.as_deref().map(|s| (s, true)),
         };
-        let mut down_src = CountRead {
+        let remote = CountWrite {
             inner: &mut right,
-            counter: down.clone(),
+            counter: &up,
+            global: hook.stats.as_deref().map(|s| (s, false)),
         };
-        let copy_res = tokio::io::copy_bidirectional_with_sizes(
-            &mut up_src,
-            &mut down_src,
-            UP_BUF_SIZE,
-            DOWN_BUF_SIZE,
-        )
-        .await;
-        let (up_bytes, down_bytes) = match copy_res {
-            Ok((u, d)) => {
-                up.store(u, Ordering::Relaxed);
-                down.store(d, Ordering::Relaxed);
-                (u, d)
-            }
-            Err(_) => {
-                // 中断路径 copy_bidirectional 不回传已传字节：用读侧实时计数兜底，不丢账
-                (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed))
-            }
-        };
-        if let Some(s) = &hook.stats {
-            s.add_up(up_bytes);
-            s.add_down(down_bytes);
+        let (cr, cw) = tokio::io::split(client);
+        let (rr, rw) = tokio::io::split(remote);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = async {
+                tokio::try_join!(adaptive_copy(cr, rw, false), adaptive_copy(rr, cw, true))
+            } => {}
         }
+        let up_bytes = up.load(Ordering::Relaxed);
+        let down_bytes = down.load(Ordering::Relaxed);
         drop(guard);
         return (up_bytes, down_bytes);
     }
@@ -323,6 +381,10 @@ pub async fn relay(
 
     let fused = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    let cancel = registered
+        .as_ref()
+        .map(|rc| rc.cancel.clone())
+        .unwrap_or_default();
     let t1: JoinHandle<()> = tokio::spawn(pump(
         lr,
         rw,
@@ -333,6 +395,7 @@ pub async fn relay(
         brutal_pacer.clone(),
         fused.clone(),
         Dir::Up,
+        cancel.clone(),
     ));
     let t2: JoinHandle<()> = tokio::spawn(pump(
         rr,
@@ -344,6 +407,7 @@ pub async fn relay(
         brutal_pacer,
         fused.clone(),
         Dir::Down,
+        cancel.clone(),
     ));
 
     if let (Some(t), Some(id)) = (&hook.table, id) {
@@ -359,11 +423,16 @@ pub async fn relay(
             None
         },
         user: hook.user.clone(),
+        cancel: Some(cancel.clone()),
         t1: Some(t1.abort_handle()),
         t2: Some(t2.abort_handle()),
     };
 
-    let _ = tokio::join!(t1, t2);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = async { tokio::join!(t1, t2) } => {}
+    }
     drop(guard);
     (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed))
 }
@@ -417,12 +486,21 @@ async fn pump<R, W>(
     brutal: Option<Arc<BrutalPacer>>,
     fused: Arc<std::sync::atomic::AtomicBool>,
     dir: Dir,
+    cancel: CancelToken,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     const MAX_CHAIN: usize = 4;
     let mut bufs: Vec<vp_common::bufpool::PooledBuf> = Vec::with_capacity(MAX_CHAIN);
+    let acquire = || {
+        vp_common::budget::try_acquire(vp_common::ResourceKind::Tcp, vp_common::bufpool::BUF_SIZE)
+    };
+    let Some(initial) = acquire() else {
+        cancel.cancel();
+        return;
+    };
+    let mut permits = vec![initial];
     bufs.push(get_buf());
     let mut lens = [0usize; MAX_CHAIN];
     loop {
@@ -444,6 +522,8 @@ async fn pump<R, W>(
         // 有已就绪数据就追加，没有（Pending / EOF / 错误）带着已攒数据立即写出，绝不持数据阻塞
         while count < MAX_CHAIN && lens[count - 1] >= 2048 {
             if count == bufs.len() {
+                let Some(extra) = acquire() else { break };
+                permits.push(extra);
                 bufs.push(get_buf());
             }
             match probe_read(&mut r, bufs[count].spare_mut()).await {
@@ -527,6 +607,43 @@ mod tests {
     use super::*;
     use tokio::io::duplex;
     use vp_common::bufpool::BUF_SIZE;
+
+    #[tokio::test]
+    async fn live_global_bytes_count_successful_writes_once() {
+        // A tiny downstream buffer makes the relay read ahead. Only bytes
+        // accepted by the other side count, even when the task is cancelled.
+        for cancel in [false, true] {
+            let stats = Arc::new(Stats::default());
+            let (left, mut client) = duplex(4096);
+            let (right, mut server) = duplex(64);
+            let hook = RelayHook {
+                stats: Some(stats.clone()),
+                ..Default::default()
+            };
+            let task = tokio::spawn(relay(Box::new(left), Box::new(right), hook));
+            client.write_all(&[1; 127]).await.unwrap();
+            let mut buf = [0; 64];
+            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(stats.snapshot().upload, 64);
+            assert!(stats.idle_seconds().is_some());
+            assert_eq!(stats.snapshot().download, 0);
+            server.read_exact(&mut buf[..63]).await.unwrap();
+            server.write_all(&[2; 17]).await.unwrap();
+            client.read_exact(&mut buf[..17]).await.unwrap();
+            let active = stats.snapshot();
+            assert_eq!((active.upload, active.download), (127, 17));
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                client.shutdown().await.unwrap();
+                server.shutdown().await.unwrap();
+                assert_eq!(task.await.unwrap(), (127, 17));
+            }
+            let final_stats = stats.snapshot();
+            assert_eq!((final_stats.upload, final_stats.download), (127, 17));
+        }
+    }
 
     #[tokio::test]
     async fn relay_transfers_both_ways() {
@@ -651,7 +768,7 @@ mod tests {
 
     /// 回归（GUI 三个流量统计页全 0 的根因）：无 QoS 快速路径此前只在连接结束时
     /// store 计数，而条目随即被 RelayGuard 删除 —— /connections 快照里 per-conn
-    /// 流量恒为 0。现在读侧实时计数，连接存活期间就必须可见。
+    /// 流量恒为 0。现在写侧实时计数，连接存活期间就必须可见。
     #[tokio::test]
     async fn conn_counters_visible_while_connection_alive() {
         let table = Arc::new(ConnTable::new());
@@ -701,6 +818,71 @@ mod tests {
         assert_eq!(up, 100);
         assert_eq!(down, 0);
         assert!(table.is_empty());
+    }
+
+    /// 回归：`close_all()` 之后转发任务必须真正退出，不能出现
+    /// "连接表已清空但仍在继续传输"的幽灵连接。
+    ///
+    /// 覆盖两条快速路径：无 QoS 的 `copy_bidirectional_with_sizes` 与
+    /// 有 QoS 的双泵；两者都只靠取消信号退出，没有可中止的独立泵任务。
+    #[tokio::test]
+    async fn close_all_stops_fast_path_relay() {
+        for qos in [false, true] {
+            let table = Arc::new(ConnTable::new());
+            let stats = Arc::new(Stats::default());
+            let meta = ConnMeta {
+                id: 11,
+                inbound: "tun".into(),
+                network: "tcp",
+                host: "unreachable.invalid".into(),
+                dst_port: 443,
+                src: None,
+                process: None,
+                user: None,
+                rule: None,
+                chain: None,
+                start: 0,
+            };
+            let (a1, mut a2) = duplex(4096);
+            let (b1, mut b2) = duplex(4096);
+            let t = table.clone();
+            let hook = RelayHook {
+                table: Some(t),
+                meta: Some(meta),
+                stats: Some(stats.clone()),
+                limiter: qos
+                    .then(|| Arc::new(BandwidthLimiter::from_bytes_per_sec(Some(1e9), Some(1e9)))),
+                ..Default::default()
+            };
+            let handle = tokio::spawn(async move { relay(Box::new(a1), Box::new(b1), hook).await });
+
+            // 先让转发真正跑起来并建立连接表条目
+            a2.write_all(&[7u8; 32]).await.unwrap();
+            let mut buf = [0u8; 32];
+            b2.read_exact(&mut buf).await.unwrap();
+            assert_eq!(table.len(), 1, "转发期间应有连接表条目");
+
+            let closed = table.close_all();
+            assert_eq!(closed, 1);
+            assert!(table.is_empty());
+
+            // 转发任务必须结束：不关闭任何一端也应自行退出
+            tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                .await
+                .expect("close_all 后转发任务仍在运行")
+                .expect("relay 任务异常");
+            assert!(stats.snapshot().connections == 0, "连接统计应已回收");
+
+            // 关闭后对端不再收到任何数据（无残留转发）
+            let sent = a2.write_all(&[9u8; 16]).await;
+            let after =
+                tokio::time::timeout(std::time::Duration::from_millis(200), b2.read(&mut buf))
+                    .await;
+            assert!(
+                sent.is_err() || matches!(after, Ok(Ok(0)) | Err(_)),
+                "关闭后不应再有字节被转发"
+            );
+        }
     }
 
     /// 回归：载荷恰好是 BUF_SIZE 整数倍且发端不关闭连接（请求-响应模式）。

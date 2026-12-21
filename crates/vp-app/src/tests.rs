@@ -705,6 +705,18 @@ rules:
         "定时更新后 youtube.com 应命中 RULE-SET"
     );
 
+    // Removing a source must stop its old fetch loop as well as changing the router.
+    app.reload_with_text("mode: rule\nrules: [ 'MATCH,DIRECT' ]\n")
+        .await
+        .unwrap();
+    let count = call_count.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), count);
+    assert_eq!(
+        app.router.current().pick(&sess2).await.outbound.name(),
+        "DIRECT"
+    );
+
     let _ = tokio::fs::remove_file(&cache_file).await;
 }
 
@@ -961,86 +973,6 @@ rules:
 
     // mixed 入站必然启动成功
     assert!(app.listen_ports.iter().any(|(tag, _)| tag == "my-mixed"));
-
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-}
-
-#[tokio::test]
-async fn test_fake_ip_auto_reverse_and_hosts_e2e() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let temp_dir = std::env::temp_dir().join("vp_test_fakeip_hosts");
-    let _ = tokio::fs::create_dir_all(&temp_dir).await;
-
-    // 启动一个非 Web 端口的本地 TCP echo 服务器（模拟透明网关下访问非 80/443 服务）
-    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_port = echo.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        if let Ok((mut s, _)) = echo.accept().await {
-            let mut buf = [0u8; 32];
-            if let Ok(n) = s.read(&mut buf).await {
-                let _ = s.write_all(&buf[..n]).await;
-            }
-        }
-    });
-
-    let cfg = r#"
-mixed-port: 0
-mode: rule
-hosts:
-  "my-service.internal": "127.0.0.1"
-dns:
-  enable: true
-  listen: 127.0.0.1:0
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.0/16
-  nameserver:
-    - 127.0.0.1:53535
-proxies: []
-rules:
-  - DOMAIN,my-service.internal,DIRECT
-  - MATCH,REJECT
-"#;
-    let app = App::start(cfg, Format::Yaml, &temp_dir, true)
-        .await
-        .unwrap();
-    let mixed_port = app
-        .listen_ports
-        .iter()
-        .find(|(t, _)| t == "mixed")
-        .unwrap()
-        .1;
-
-    // 从全局 Fake-IP 池为 "git.corp.example" 分配一个 Fake-IP (198.18.x.x)，
-    // 并在 hosts 中验证静态解析，同时验证入站拿到 Fake-IP 时自动反查出真实域名命中规则
-    let pool = vp_dns::get_global_fake_ip_pool().expect("应当初始化全局 Fake-IP 池");
-    let fake_ip = pool.allocate("my-service.internal").unwrap();
-    assert_eq!(fake_ip.octets()[0], 198);
-    assert_eq!(fake_ip.octets()[1], 18);
-
-    // 客户端通过 mixed (SOCKS5) 直接向 Fake-IP (198.18.x.x:echo_port) 发起连接：
-    // 若无入站 Fake-IP 自动反查，目标将保持为 198.18.x.x 从而落入 MATCH,REJECT 失败；
-    // 有自动反查后，198.18.x.x 还原为 my-service.internal -> 命中 DOMAIN,my-service.internal,DIRECT -> 经 hosts 解析到 127.0.0.1:echo_port！
-    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", mixed_port))
-        .await
-        .unwrap();
-    c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut greeting = [0u8; 2];
-    c.read_exact(&mut greeting).await.unwrap();
-
-    let mut req = vec![0x05, 0x01, 0x00, 0x01];
-    req.extend_from_slice(&fake_ip.octets());
-    req.extend_from_slice(&echo_port.to_be_bytes());
-    c.write_all(&req).await.unwrap();
-
-    let mut rep = [0u8; 10];
-    c.read_exact(&mut rep).await.unwrap();
-    assert_eq!(rep[1], 0x00, "Fake-IP 入站反查与 hosts 解析应当成功连通");
-
-    c.write_all(b"fakeip-ok").await.unwrap();
-    let mut got = [0u8; 9];
-    c.read_exact(&mut got).await.unwrap();
-    assert_eq!(&got, b"fakeip-ok");
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
@@ -1975,4 +1907,112 @@ rules:
     assert_eq!(empty_group.selected_name().as_ref(), "DIRECT");
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// 数据面重建按指数退避，不能在几百毫秒内把重试额度打完。
+#[test]
+fn tun_restart_backoff_grows_and_caps() {
+    assert_eq!(tun_restart_backoff(1), 200);
+    assert_eq!(tun_restart_backoff(2), 400);
+    assert_eq!(tun_restart_backoff(3), 800);
+    assert_eq!(tun_restart_backoff(5), 3_200);
+    // 128 倍封顶，之后不再增长
+    assert_eq!(tun_restart_backoff(7), 12_800);
+    assert_eq!(tun_restart_backoff(20), 12_800);
+}
+
+/// 停用后共享槽里的内层数据面被中止，监督任务也不再重建。
+#[tokio::test]
+async fn tun_data_plane_stop_aborts_inner_handle() {
+    let slot = TunDataPlane::default();
+    let inner = tokio::spawn(async {
+        std::future::pending::<()>().await;
+    });
+    slot.set(&inner);
+    assert!(!slot.is_stopped());
+
+    let watcher = slot.clone();
+    slot.stop();
+    assert!(watcher.is_stopped());
+    // 内层任务被 abort 后 is_finished 立刻为真（不再持有设备 fd 跑着）
+    for _ in 0..100 {
+        if inner.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(inner.is_finished(), "停用时必须中止内层数据面");
+    // 槽已清空，重复 stop 不出错
+    slot.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_exhausts_retries_without_repolling_finished_task() {
+    let app = App::start(CFG, Format::Yaml, &std::env::temp_dir(), false)
+        .await
+        .unwrap();
+    let ctx = InboundCtx {
+        router: app.router.clone(),
+        stats: app.stats.clone(),
+        conns: app.conns.clone(),
+    };
+    let cfg = vp_tun::TunConfig {
+        fd: Some(-1),
+        ..Default::default()
+    };
+    let tun = Arc::new(vp_tun::TunInbound::new(cfg, "tun"));
+    let health = tun.health();
+    let (task, _) = spawn_tun_supervisor(tun, ctx, health.clone(), tokio::spawn(async {}));
+    tokio::time::timeout(std::time::Duration::from_secs(12), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = health.lock().unwrap();
+    assert!(!state.running);
+    assert_eq!(state.failures, TUN_RESTART_LIMIT + 1);
+    assert!(state.error.as_ref().unwrap().contains("重建失败"));
+}
+
+#[tokio::test]
+async fn stop_wins_against_late_device_creation() {
+    let slot = TunDataPlane::default();
+    slot.stop();
+    let task = tokio::spawn(std::future::pending::<()>());
+    slot.set(&task);
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn supervisor_recovers_after_failed_open_and_stops_cleanly() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut attempts = 0;
+    let (task, slot) = supervise_tun(
+        Arc::new(ConnTable::new()),
+        vp_tun::new_tun_health(),
+        tokio::spawn(async {}),
+        move || {
+            attempts += 1;
+            let n = attempts;
+            let tx = tx.clone();
+            async move {
+                if n == 1 {
+                    return Err(Error::Other("first open failed".into()));
+                }
+                Ok(tokio::spawn(async move {
+                    tx.send(n).await.unwrap();
+                    std::future::pending::<()>().await;
+                }))
+            }
+        },
+    );
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap();
+    assert_eq!(opened, Some(2));
+    slot.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
 }

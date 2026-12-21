@@ -19,6 +19,7 @@ pub(crate) async fn reload_into(
         conns: &st.conns,
         dns_handle: &st.dns_handle,
         restart_required_fields: &st.restart_required_fields,
+        background_tasks: &st.background_tasks,
     };
     let restart_fields = crate::commit_reload(&target, path, text, fmt, dir)
         .await
@@ -32,9 +33,27 @@ pub(crate) async fn handle_configs_get(
     st: &ApiState,
     router: &vp_router::Router,
 ) {
-    let tun_st = st.tun_status.read().unwrap().clone();
+    let mut tun_st = st.tun_status.read().unwrap().clone();
+    // 数据面真实健康状态（数据面异常退出后这里会立刻反映出来，而不是一直报 running）
+    if let Some(rt) = st.tun_runtime.read().unwrap().as_ref() {
+        if let Ok(health) = rt.health.lock() {
+            tun_st.running = health.running && !rt.data_plane.is_finished();
+            tun_st.error = health.error.clone();
+            tun_st.failures = health.failures;
+        }
+    }
     let dns_st = st.dns_status.read().unwrap().clone();
     let restart_fields = st.restart_required_fields.read().unwrap().clone();
+    // 轻量健康检查字段：宿主按需读取即可判断"内核活着但数据面已经不动了"，
+    // 不需要持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
+    let last_forward_ms = st
+        .stats
+        .last_forward_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let idle_seconds = st.stats.idle_seconds();
+    let active_connections = st.stats.snapshot().connections;
+    let exit_outbound = router.effective_outbound_name();
+    let tun_dns = tun_st.running && tun_st.dns_hijack;
     reply(
         stream,
         200,
@@ -43,8 +62,13 @@ pub(crate) async fn handle_configs_get(
             "mode": format!("{:?}", router.mode()).to_lowercase(),
             "tun": tun_st,
             "dns": dns_st,
+            "tun_dns": tun_dns,
             "restart_required": !restart_fields.is_empty(),
             "restart_required_fields": restart_fields,
+            "last_forward_ms": last_forward_ms,
+            "idle_seconds": idle_seconds,
+            "active_connections": active_connections,
+            "exit_outbound": exit_outbound,
         }),
     )
     .await;
@@ -207,13 +231,18 @@ pub(crate) async fn handle_rules_get(
 }
 
 pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
+    vp_tun::clear_dns_fail_cache();
     st.dns_handle.resolver().flush_cache();
+    // DNS 结论变了，靠嗅探缓存兜底的旧域名也不能再用
+    vp_core::sniff::sniff_cache_clear();
     reply(stream, 200, "OK", &json!({"message": "dns cache flushed"})).await;
 }
 
 pub(crate) async fn handle_fakeip_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
     vp_dns::flush_global_fake_ip_pool();
+    vp_tun::clear_dns_fail_cache();
     st.dns_handle.resolver().flush_cache();
+    vp_core::sniff::sniff_cache_clear();
     reply(stream, 204, "No Content", &json!({})).await;
 }
 

@@ -1,5 +1,7 @@
 //! RULE-SET 加载：mihomo 生态文本/ YAML 两种 format，domain / ipcidr / classical 三种 behavior。
 
+use std::sync::Arc;
+
 use crate::domain::DomainTrie;
 use crate::ipset::IpIntervalSetBuilder;
 use crate::{CompileEnv, MatchCtx, Matcher};
@@ -22,12 +24,61 @@ impl Behavior {
     }
 }
 
-/// 解析后的 provider 载荷
+/// 已解析的规则集：解析一次后由 `Arc` 共享，编译/热更新/多次 RULE-SET 引用都不再重新解析。
+#[derive(Clone)]
+pub struct RuleSet {
+    pub behavior: Behavior,
+    pub payload: Arc<ProviderPayload>,
+}
+
+/// 规则集表：name → 已解析规则集（解析一次，编译期只取 Arc 引用）。
+pub type ProviderMap = std::collections::HashMap<String, RuleSet>;
+
+impl RuleSet {
+    /// 解析字节流并固化为可共享的规则集（每次加载只解析这一遍）。
+    pub fn parse(
+        data: &[u8],
+        behavior: Behavior,
+        env: Option<&CompileEnv>,
+    ) -> Result<RuleSet, String> {
+        Ok(RuleSet {
+            behavior,
+            payload: Arc::new(load_payload_bytes(data, behavior, env)?),
+        })
+    }
+
+    /// 宽松解析：文本层坏行按 mihomo 语义跳过（不因单行废掉整份规则集），
+    /// 需要规则引擎环境的 classical 行留原文，编译期 `materialize` 补编译。
+    pub fn parse_lenient(data: &[u8], behavior: Behavior) -> Result<RuleSet, String> {
+        Ok(RuleSet {
+            behavior,
+            payload: Arc::new(load_payload_lenient(data, behavior)?),
+        })
+    }
+
+    /// classical 规则集里极少数需要规则引擎环境才能编译的行（PROCESS/REGEX/PORT/逻辑…）
+    /// 在解析阶段没有 env 时先留原文，编译阶段在这里补编译一次；
+    /// 域名/IP 集合（解析大头）直接复用，不再重新解析。
+    pub fn materialize(&self, env: &CompileEnv) -> Result<RuleSet, String> {
+        let ProviderPayload::Classical(c) = &*self.payload else {
+            return Ok(self.clone());
+        };
+        c.materialize(env).map(|c| RuleSet {
+            behavior: self.behavior,
+            payload: Arc::new(ProviderPayload::Classical(Arc::new(c))),
+        })
+    }
+}
+
+/// 解析后的 provider 载荷。
+///
+/// 内部用 `Arc`：一份规则集只解析一次，规则编译/热更新/多次 RULE-SET 引用
+/// 都共享同一个不可变对象，既不再重复解析，也不重复占用内存。
 pub enum ProviderPayload {
-    Domain(Box<DomainSet>),
-    Ip(Box<crate::ipset::IpIntervalSet>),
+    Domain(Arc<DomainSet>),
+    Ip(Arc<crate::ipset::IpIntervalSet>),
     /// classical：支持全部顶层规则类型（RULE-SET / SUB-RULE / MATCH 除外，对齐 mihomo）
-    Classical(Box<ClassicalSet>),
+    Classical(Arc<ClassicalSet>),
 }
 
 pub struct DomainSet {
@@ -56,9 +107,11 @@ impl DomainSet {
 /// 高频类型（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR）并入共享集合，
 /// 保证十万级规则集的内存与匹配速度；其余类型由规则引擎逐行编译进 `rest`。
 pub struct ClassicalSet {
-    pub domains: DomainSet,
-    pub ips: crate::ipset::IpIntervalSet,
+    pub domains: Arc<DomainSet>,
+    pub ips: Arc<crate::ipset::IpIntervalSet>,
     pub rest: Vec<Matcher>,
+    /// 解析阶段缺 env 时留下的 rest 原文（编译期补编译），正常情况下为空
+    rest_lines: Vec<String>,
     /// 是否有未带 no-resolve 的目标 IP 类规则（决定路由器是否惰性解析 DNS）
     needs_ip: bool,
 }
@@ -74,6 +127,40 @@ impl ClassicalSet {
 
     pub fn needs_dst_ip(&self) -> bool {
         self.needs_ip
+    }
+
+    /// 用规则引擎环境补编译 rest 行；域名/IP 集合共享 Arc 不复制
+    fn materialize(&self, env: &CompileEnv) -> Result<ClassicalSet, String> {
+        if self.rest_lines.is_empty() {
+            return Ok(ClassicalSet {
+                domains: self.domains.clone(),
+                ips: self.ips.clone(),
+                rest: self.rest.clone(),
+                rest_lines: Vec::new(),
+                needs_ip: self.needs_ip,
+            });
+        }
+        let mut rest = self.rest.clone();
+        let mut needs_ip = self.needs_ip;
+        for line in &self.rest_lines {
+            match crate::compile_classical_line(line, env) {
+                Ok(Some((m, no_resolve))) => {
+                    needs_ip |= !no_resolve && m.needs_dst_ip();
+                    rest.push(m);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("classical 规则集跳过无法解析的行 {line:?}: {e}");
+                }
+            }
+        }
+        Ok(ClassicalSet {
+            domains: self.domains.clone(),
+            ips: self.ips.clone(),
+            rest,
+            rest_lines: Vec::new(),
+            needs_ip,
+        })
     }
 }
 
@@ -108,6 +195,21 @@ pub fn load_payload_bytes(
     behavior: Behavior,
     env: Option<&CompileEnv>,
 ) -> Result<ProviderPayload, String> {
+    load_payload_inner(data, behavior, env, env.is_none())
+}
+
+/// 加载期解析：与 `load_payload_bytes(env=None)` 的区别是 classical 坏行只跳过、不报错，
+/// 且把需要规则引擎环境的行留原文，等编译阶段补编译（解析只做一次）。
+pub fn load_payload_lenient(data: &[u8], behavior: Behavior) -> Result<ProviderPayload, String> {
+    load_payload_inner(data, behavior, None, false)
+}
+
+fn load_payload_inner(
+    data: &[u8],
+    behavior: Behavior,
+    env: Option<&CompileEnv>,
+    strict_classical_ip: bool,
+) -> Result<ProviderPayload, String> {
     // 1. 优先探测二进制格式
     if data.starts_with(&crate::consts::MRS_MAGIC) || data.starts_with(&crate::consts::ZSTD_MAGIC) {
         return crate::mrs::parse_mrs(data);
@@ -126,7 +228,7 @@ pub fn load_payload_bytes(
             for line in lines {
                 insert_domain_line(&mut trie, &mut keywords, &line);
             }
-            Ok(ProviderPayload::Domain(Box::new(DomainSet {
+            Ok(ProviderPayload::Domain(Arc::new(DomainSet {
                 trie,
                 keywords,
             })))
@@ -137,7 +239,7 @@ pub fn load_payload_bytes(
                 let cidr = line.split(',').next().unwrap_or("").trim();
                 b.insert_cidr(cidr)?;
             }
-            Ok(ProviderPayload::Ip(Box::new(b.build())))
+            Ok(ProviderPayload::Ip(Arc::new(b.build())))
         }
         Behavior::Classical => {
             let mut domains = DomainSet {
@@ -146,6 +248,7 @@ pub fn load_payload_bytes(
             };
             let mut ips = IpIntervalSetBuilder::new();
             let mut rest = Vec::new();
+            let mut rest_lines = Vec::new();
             let mut needs_ip = false;
             // 同 mihomo：单行无法解析只告警跳过，不让整个规则集失效
             let skip = |line: &str, e: &str| {
@@ -169,11 +272,15 @@ pub fn load_payload_bytes(
                     "IP-CIDR" | "IP-CIDR6" => match ips.insert_cidr(payload) {
                         Ok(()) => needs_ip |= !parts.any(|p| p.eq_ignore_ascii_case("no-resolve")),
                         // 拉取校验（env = None）保持严格：宁可保留旧缓存，也不用可能截断的新内容
-                        Err(e) if env.is_none() => return Err(format!("{line:?}: {e}")),
+                        Err(e) if strict_classical_ip => return Err(format!("{line:?}: {e}")),
                         Err(e) => skip(&line, &e),
                     },
                     _ => {
-                        let Some(env) = env else { continue };
+                        let Some(env) = env else {
+                            // 缺 env 时只留原文，编译阶段 materialize 补编译
+                            rest_lines.push(line);
+                            continue;
+                        };
                         match crate::compile_classical_line(&line, env) {
                             Ok(Some((m, no_resolve))) => {
                                 needs_ip |= !no_resolve && m.needs_dst_ip();
@@ -185,10 +292,11 @@ pub fn load_payload_bytes(
                     }
                 }
             }
-            Ok(ProviderPayload::Classical(Box::new(ClassicalSet {
-                domains,
-                ips: ips.build(),
+            Ok(ProviderPayload::Classical(Arc::new(ClassicalSet {
+                domains: Arc::new(domains),
+                ips: Arc::new(ips.build()),
                 rest,
+                rest_lines,
                 needs_ip,
             })))
         }
@@ -259,6 +367,57 @@ pub fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #10：同一份已解析规则集被多条 RULE-SET 引用时共享同一个 Arc（既不重解析也不重复占内存）
+    #[test]
+    fn parsed_ruleset_is_shared_across_references() {
+        let set = RuleSet::parse_lenient(
+            b"DOMAIN-SUFFIX,example.com\nDOMAIN-SUFFIX,ads.example.net\n",
+            Behavior::Domain,
+        )
+        .unwrap();
+        let shared = set.clone();
+        assert!(Arc::ptr_eq(&set.payload, &shared.payload));
+        // 解析一次后重复取用不再产生新的载荷对象
+        let again = shared.clone();
+        assert!(Arc::ptr_eq(&set.payload, &again.payload));
+    }
+
+    /// #10：classical 规则集在编译期补编译 rest 行，域名/IP 集合共享不复制
+    #[test]
+    fn classical_materialize_compiles_deferred_lines() {
+        let set = RuleSet::parse_lenient(
+            b"DOMAIN-SUFFIX,github.com\nDST-PORT,8000-8100\nIP-CIDR,8.8.8.0/24\n",
+            Behavior::Classical,
+        )
+        .unwrap();
+        // 解析期缺 env：端口这类行留原文，未编译进 rest
+        let ProviderPayload::Classical(before) = &*set.payload else {
+            panic!()
+        };
+        assert!(before.rest.is_empty(), "解析期不该编译需要 env 的行");
+
+        let env = CompileEnv {
+            is_known_target: &|_| true,
+            geosite: &None,
+            #[cfg(feature = "geoip")]
+            geoip: &None,
+            #[cfg(feature = "geoip")]
+            asn: &None,
+            providers: &ProviderMap::new(),
+            sub_rules: &std::collections::HashMap::new(),
+        };
+        let materialized = set.materialize(&env).unwrap();
+        let ProviderPayload::Classical(after) = &*materialized.payload else {
+            panic!()
+        };
+        assert_eq!(after.rest.len(), 1, "端口行应在编译期补齐");
+        assert!(
+            Arc::ptr_eq(&before.domains, &after.domains),
+            "域名集合应共享同一个对象，不重新解析"
+        );
+        assert!(Arc::ptr_eq(&before.ips, &after.ips), "IP 集合同样共享");
+    }
 
     #[test]
     fn domain_list_syntax() {

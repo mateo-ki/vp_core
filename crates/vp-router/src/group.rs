@@ -52,6 +52,8 @@ pub struct GroupSpec {
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
     pub fallback: Option<String>,
+    /// 启动预选成员（配置里的 `default`）
+    pub default: Option<String>,
 }
 
 impl GroupSpec {
@@ -68,6 +70,7 @@ impl GroupSpec {
             filter: None,
             exclude_filter: None,
             fallback: None,
+            default: None,
         }
     }
 }
@@ -96,6 +99,7 @@ pub fn group_spec(g: &vp_config::GroupCfg) -> GroupSpec {
         filter: g.filter.clone(),
         exclude_filter: g.exclude_filter.clone(),
         fallback: g.fallback.clone(),
+        default: g.default.clone(),
     }
 }
 
@@ -127,14 +131,19 @@ impl Group {
     ) -> Arc<Self> {
         let member_names: Vec<Arc<str>> = members.iter().map(|m| m.name().into()).collect();
         let n = members.len();
+        let initial = spec
+            .default
+            .as_deref()
+            .and_then(|name| member_names.iter().position(|n| &**n == name))
+            .unwrap_or(0);
         Arc::new(Group {
             name: spec.name.into(),
             ty: spec.ty,
             members,
             member_names,
-            select_now: AtomicUsize::new(0),
+            select_now: AtomicUsize::new(initial),
             rr_counter: AtomicU32::new(0),
-            selected: AtomicUsize::new(0),
+            selected: AtomicUsize::new(initial),
             alive: Mutex::new(vec![false; n]),
             delay_ms: Mutex::new(vec![None; n]),
             test_url: spec
@@ -273,13 +282,35 @@ impl Group {
     }
 
     pub fn member_states(&self) -> Vec<(Arc<str>, Option<u32>, bool)> {
-        let delay = self.delay_ms.lock().unwrap();
         let alive = self.alive.lock().unwrap();
+        let delay = self.delay_ms.lock().unwrap();
         self.member_names
             .iter()
             .enumerate()
             .map(|(i, n)| (n.clone(), delay[i], alive[i]))
             .collect()
+    }
+
+    /// Manual group tests use only this round's successful samples. Keep the
+    /// parent selector on this group so periodic checks can still move it.
+    pub fn select_fastest_probe(&self, delay: impl Fn(&str) -> Option<u64>) {
+        if self.ty != GroupType::UrlTest {
+            return;
+        }
+        let best = self
+            .member_names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| {
+                if matches!(name.as_ref(), "DIRECT" | "REJECT") {
+                    return None;
+                }
+                delay(name).filter(|ms| *ms > 0).map(|ms| (ms, i))
+            })
+            .min();
+        if let Some((_, index)) = best {
+            self.selected.store(index, Ordering::Relaxed);
+        }
     }
 
     /// 手动触发全部成员测速（API delay 接口）
@@ -378,8 +409,6 @@ impl Group {
                 return;
             }
         };
-        // 高性能并发工作池：提升至 128 并发，100 节点在一轮内瞬间完成，彻底消除分批排队造成的长耗时
-        const PROBE_WORKERS: usize = 128;
         let semaphore = global_probe_semaphore().clone();
         let members = Arc::new(self.members.clone());
         let next = Arc::new(AtomicUsize::new(0));
@@ -403,8 +432,18 @@ impl Group {
                         break;
                     }
                     let m = members[i].clone();
-                    let _permit = sem.acquire().await.ok();
-                    let ms = match probe_target(&m, &target, Duration::from_secs(5)).await {
+                    // 并发名额与探测共享同一超时预算：排不上队按失败处理，不无限等待
+                    let budget = Duration::from_secs(5);
+                    let deadline = tokio::time::Instant::now() + budget;
+                    let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
+                        Ok(Ok(p)) => Some(p),
+                        _ => {
+                            results[i].store(u32::MAX, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let ms = match probe_target(&m, &target, left).await {
                         Ok(d) => (d.as_millis() as u32).max(1),
                         Err(_) => u32::MAX,
                     };
@@ -561,31 +600,78 @@ impl ProbeTarget {
     }
 }
 
+pub const PROBE_WORKERS: usize = 32;
+
+fn probe_plan(host: &str, remaining: Duration) -> (Duration, Option<&'static str>) {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let matches = |domain: &str| {
+        host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+    };
+    let fallback = if matches("gstatic.com") || matches("google.com") {
+        "http://cp.cloudflare.com/generate_204"
+    } else if matches("cloudflare.com") {
+        "http://www.gstatic.com/generate_204"
+    } else {
+        return (remaining, None);
+    };
+    (
+        remaining
+            .mul_f64(0.7)
+            .max(Duration::from_millis(200))
+            .min(remaining),
+        Some(fallback),
+    )
+}
+
+#[test]
+fn custom_probe_uses_entire_budget() {
+    let duration = Duration::from_secs(5);
+    for host in ["notgoogle.com", "google.com.invalid", "custom.test"] {
+        assert_eq!(probe_plan(host, duration), (duration, None));
+    }
+    for host in ["WWW.GSTATIC.COM.", "google.com", "cp.cloudflare.com"] {
+        let (primary, backup) = probe_plan(host, duration);
+        assert_eq!(primary, Duration::from_millis(3500));
+        assert!(backup.is_some());
+    }
+}
+
 /// 对任意独立出站节点执行 URL 延迟探测（返回毫秒，支持自定义超时与容灾回退）
+///
+/// 超时为**整次测速**的总预算：主目标用掉多少，备用目标就只剩多少，
+/// 不再让"主目标 + 备用目标"各吃一个完整超时（5 秒配置实际拖到 10 秒）。
 pub async fn url_test_outbound_with_timeout(
     o: &Arc<dyn Outbound>,
     url: &str,
     timeout: Duration,
 ) -> Result<u32> {
     let target = ProbeTarget::build(url)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    // Queue time counts towards the same deadline as both attempts.
     let sem = global_probe_semaphore().clone();
-    let _permit = sem.acquire().await.ok();
+    let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
+        Ok(Ok(p)) => Some(p),
+        _ => {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "probe: 并发名额等待超时",
+            )));
+        }
+    };
 
-    // 1. 优先尝试主测速目标
-    match probe_target(o, &target, timeout).await {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (primary_budget, fallback_url) = probe_plan(&target.host, remaining);
+    match probe_target(o, &target, primary_budget).await {
         Ok(d) => Ok((d.as_millis() as u32).max(1)),
         Err(primary_err) => {
-            // 2. 跨目标双探活容灾：若主目标为 gstatic/google 失败，自动尝试 cloudflare 204；反之亦然
-            let fallback_url = if url.contains("gstatic.com") || url.contains("google.com") {
-                Some("http://cp.cloudflare.com/generate_204")
-            } else if url.contains("cloudflare.com") {
-                Some("http://www.gstatic.com/generate_204")
-            } else {
-                None
-            };
+            // 备用目标只能用剩下的预算
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left < Duration::from_millis(50) {
+                return Err(primary_err);
+            }
             if let Some(fb) = fallback_url {
                 if let Ok(fb_target) = ProbeTarget::build(fb) {
-                    if let Ok(d) = probe_target(o, &fb_target, timeout).await {
+                    if let Ok(d) = probe_target(o, &fb_target, left).await {
                         return Ok((d.as_millis() as u32).max(1));
                     }
                 }
@@ -668,7 +754,7 @@ async fn probe_target(
 
 static PROBE_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 fn global_probe_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
-    PROBE_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(128)))
+    PROBE_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PROBE_WORKERS)))
 }
 
 fn parse_test_url(url: &str) -> Result<(String, u16, String)> {
@@ -1295,6 +1381,12 @@ mod tests {
         // b 只快 10ms < tolerance 50：不切换
         g.apply_probe_results(&[Some(105), Some(95)]);
         assert_eq!(g.selected_name().as_ref(), "a");
+        g.select_fastest_probe(|name| Some(if name == "a" { 105 } else { 95 }));
+        assert_eq!(g.selected_name().as_ref(), "b");
+        g.select_fastest_probe(|_| Some(0));
+        assert_eq!(g.selected_name().as_ref(), "b");
+        g.apply_probe_results(&[Some(80), None]);
+        assert_eq!(g.selected_name().as_ref(), "a");
         // b 快 100ms > tolerance：切换
         g.apply_probe_results(&[Some(200), Some(90)]);
         assert_eq!(g.selected_name().as_ref(), "b");
@@ -1332,6 +1424,7 @@ mod tests {
             filter: None,
             exclude_filter: None,
             fallback: Some("fb_node".into()),
+            default: None,
         };
         let g = Group::new(spec, vec![], Some(fb_outbound));
         assert_eq!(g.selected_name().as_ref(), "fb_node");

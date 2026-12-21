@@ -20,6 +20,10 @@ pub struct Socks5PacketConn {
     /// 控制连接（drop 即结束关联）
     _ctrl: TcpStream,
     relay: Arc<UdpSocket>,
+    /// 会话目标：域名目标时下发域名，不能把 Fake-IP 发给代理服务端
+    target: DstAddr,
+    /// 会话级复用接收缓冲（#08）
+    recv_buf: vp_common::UdpRecvBuf,
 }
 
 pub async fn socks5_udp_connect(
@@ -27,6 +31,7 @@ pub async fn socks5_udp_connect(
     port: u16,
     username: &Option<String>,
     password: &Option<String>,
+    target: DstAddr,
 ) -> Result<Socks5PacketConn> {
     let mut ctrl =
         vp_transport::dial_tcp_multi(server, port, std::time::Duration::from_secs(8)).await?;
@@ -102,25 +107,23 @@ pub async fn socks5_udp_connect(
     Ok(Socks5PacketConn {
         _ctrl: ctrl,
         relay: Arc::new(relay),
+        target,
+        recv_buf: vp_common::get_udp_buf()
+            .ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
     })
 }
 
 /// SOCKS5 UDP 直发句柄：帧编码无共享状态，NAT 命中时绕过 mpsc 队列
 struct Socks5SendHandle {
     relay: Arc<UdpSocket>,
+    target: DstAddr,
 }
 
 #[async_trait]
 impl PacketSend for Socks5SendHandle {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let mut dgram = vec![0x00, 0x00, 0x00]; // rsv rsv frag
-        encode_socks_addr(
-            &DstAddr {
-                host: vp_common::Host::Ip(pkt.dst.ip()),
-                port: pkt.dst.port(),
-            },
-            &mut dgram,
-        );
+        encode_socks_addr(&vp_core::effective_udp_dst(&self.target, pkt), &mut dgram);
         dgram.extend_from_slice(&pkt.data);
         self.relay.send(&dgram).await?;
         Ok(())
@@ -131,25 +134,16 @@ impl PacketSend for Socks5SendHandle {
 impl PacketConn for Socks5PacketConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let mut dgram = vec![0x00, 0x00, 0x00]; // rsv rsv frag
-        encode_socks_addr(
-            &DstAddr {
-                host: match pkt.dst.ip() {
-                    std::net::IpAddr::V4(v4) => vp_common::Host::Ip(std::net::IpAddr::V4(v4)),
-                    std::net::IpAddr::V6(v6) => vp_common::Host::Ip(std::net::IpAddr::V6(v6)),
-                },
-                port: pkt.dst.port(),
-            },
-            &mut dgram,
-        );
+        encode_socks_addr(&vp_core::effective_udp_dst(&self.target, pkt), &mut dgram);
         dgram.extend_from_slice(&pkt.data);
         self.relay.send(&dgram).await?;
         Ok(())
     }
 
     async fn recv(&mut self) -> Result<UdpPacket> {
-        let mut buf = vec![0u8; 65535];
         loop {
-            let n = self.relay.recv(&mut buf).await?;
+            let n = self.relay.recv(self.recv_buf.buf_mut()).await?;
+            let buf = &self.recv_buf.buf()[..n];
             tracing::debug!("socks5 udp 出站收到 {n}B");
             if n < 4 || buf[2] != 0 {
                 continue;
@@ -173,6 +167,7 @@ impl PacketConn for Socks5PacketConn {
     fn send_handle(&self) -> Option<std::sync::Arc<dyn PacketSend>> {
         Some(std::sync::Arc::new(Socks5SendHandle {
             relay: self.relay.clone(),
+            target: self.target.clone(),
         }))
     }
 }
@@ -200,16 +195,12 @@ pub(crate) fn ss_encode_client_udp_dgram(
     key: &[u8],
     session_id: [u8; 8],
     packet_id: u64,
+    target: &DstAddr,
     pkt: &UdpPacket,
 ) -> Result<Vec<u8>> {
     let mut addr_payload = Vec::with_capacity(pkt.data.len() + 24);
-    encode_socks_addr(
-        &DstAddr {
-            host: vp_common::Host::Ip(pkt.dst.ip()),
-            port: pkt.dst.port(),
-        },
-        &mut addr_payload,
-    );
+    // 统一目标模型：会话目标是域名时下发域名，避免把 Fake-IP 发往远端
+    encode_socks_addr(&vp_core::effective_udp_dst(target, pkt), &mut addr_payload);
     addr_payload.extend_from_slice(&pkt.data);
 
     if cipher.is_2022 {
@@ -323,13 +314,21 @@ struct SsSendHandle {
     server: std::net::SocketAddr,
     session_id: [u8; 8],
     packet_id: Arc<AtomicU64>,
+    target: DstAddr,
 }
 
 #[async_trait]
 impl PacketSend for SsSendHandle {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
-        let dgram = ss_encode_client_udp_dgram(&self.cipher, &self.key, self.session_id, pid, pkt)?;
+        let dgram = ss_encode_client_udp_dgram(
+            &self.cipher,
+            &self.key,
+            self.session_id,
+            pid,
+            &self.target,
+            pkt,
+        )?;
         self.sock.send_to(&dgram, self.server).await?;
         Ok(())
     }
@@ -343,6 +342,10 @@ pub struct SsUdpConn {
     session_id: [u8; 8],
     packet_id: Arc<AtomicU64>,
     recv_state: Mutex<()>,
+    /// 会话目标：域名目标时下发域名，避免把 Fake-IP 发往远端
+    target: DstAddr,
+    /// 会话级复用接收缓冲（#08）
+    recv_buf: vp_common::UdpRecvBuf,
 }
 
 impl SsUdpConn {
@@ -351,6 +354,7 @@ impl SsUdpConn {
         server_port: u16,
         cipher: vp_crypto::ss::Cipher,
         key: Vec<u8>,
+        target: DstAddr,
     ) -> Result<Self> {
         let server = vp_transport::resolve_node_addrs(server_host, server_port).await?[0];
         let bind_addr: std::net::SocketAddr = if server.is_ipv6() {
@@ -369,6 +373,9 @@ impl SsUdpConn {
             session_id,
             packet_id: Arc::new(AtomicU64::new(0)),
             recv_state: Mutex::new(()),
+            target,
+            recv_buf: vp_common::get_udp_buf()
+                .ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
         })
     }
 }
@@ -377,7 +384,14 @@ impl SsUdpConn {
 impl PacketConn for SsUdpConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
         let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
-        let dgram = ss_encode_client_udp_dgram(&self.cipher, &self.key, self.session_id, pid, pkt)?;
+        let dgram = ss_encode_client_udp_dgram(
+            &self.cipher,
+            &self.key,
+            self.session_id,
+            pid,
+            &self.target,
+            pkt,
+        )?;
         self.sock.send_to(&dgram, self.server).await?;
         Ok(())
     }
@@ -390,17 +404,20 @@ impl PacketConn for SsUdpConn {
             server: self.server,
             session_id: self.session_id,
             packet_id: self.packet_id.clone(),
+            target: self.target.clone(),
         }))
     }
 
     async fn recv(&mut self) -> Result<UdpPacket> {
         let _guard = self.recv_state.lock().await;
-        let mut buf = vec![0u8; 65535];
         loop {
-            let (n, _) = self.sock.recv_from(&mut buf).await?;
-            let Ok((src, payload)) =
-                ss_decode_server_udp_dgram(&self.cipher, &self.key, self.session_id, &buf[..n])
-            else {
+            let (n, _) = self.sock.recv_from(self.recv_buf.buf_mut()).await?;
+            let Ok((src, payload)) = ss_decode_server_udp_dgram(
+                &self.cipher,
+                &self.key,
+                self.session_id,
+                &self.recv_buf.buf()[..n],
+            ) else {
                 continue;
             };
             return Ok(UdpPacket {

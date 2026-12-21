@@ -440,6 +440,23 @@ pub struct ResourceLimitsConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_connections_per_inbound: Option<u32>,
+    /// 连接总内存预算（字节）。覆盖 TCP 转发缓冲 / UDP 数据报缓冲 / DNS 任务。
+    /// 缺省 = 不限制（桌面与服务端行为不变）。
+    #[serde(
+        alias = "memory-bytes",
+        alias = "memory_bytes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_bytes: Option<usize>,
+    /// DNS 查询并发上限（缺省 64）
+    #[serde(
+        alias = "dns-concurrency",
+        alias = "dns_concurrency",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dns_concurrency: Option<u32>,
 }
 
 /// 性能与套接字参数调优配置
@@ -758,12 +775,55 @@ pub struct DnsConfig {
     pub nameserver_policy: HashMap<String, serde_yaml::Value>,
     #[serde(alias = "fallback-filter", alias = "fallback_filter", default)]
     pub fallback_filter: Option<FallbackFilterConfig>,
+    /// DNS 缓存开关（Clash `dns.disable-cache` / `dns.cache-enabled` 两种写法都认）。
+    ///
+    /// 以前内核恒开缓存，UI 上的"DNS 缓存"开关只能置灰。现在关闭后解析器既不读
+    /// 也不写缓存，每次查询都打到上游。
+    #[serde(
+        alias = "cache-enabled",
+        alias = "cache_enabled",
+        default = "default_true"
+    )]
+    pub cache_enabled: bool,
+    /// Clash `dns.independent-cache`：true（默认）表示每个 nameserver-policy
+    /// 子解析器各持一张缓存表，false 表示与主解析器共用同一张表。
+    #[serde(
+        alias = "independent-cache",
+        alias = "independent_cache",
+        default = "default_true"
+    )]
+    pub independent_cache: bool,
+    /// Clash 的老写法 `disable-cache: true`，与 `cache-enabled: false` 等价。
+    #[serde(alias = "disable_cache", default)]
+    pub disable_cache: bool,
 }
 
 impl DnsConfig {
     /// 获取实际生效的 IPv6 解析开关（优先采用 dns.ipv6；未配置时继承顶层全局 ipv6）
     pub fn is_ipv6(&self, global_ipv6: bool) -> bool {
         self.ipv6.unwrap_or(global_ipv6)
+    }
+
+    /// Fake-IP 总开关：`enhanced-mode: fake-ip` 是权威配置；未写 enhanced-mode 时
+    /// 以是否给出 `fake-ip-range` 作为兼容判据。
+    ///
+    /// 不能拿 `tun.enable` 当前置条件 —— Android 的 TUN 恒为启用，用户关闭
+    /// Fake-IP 后内核仍会建池并返回虚拟 IP。
+    /// 缓存是否开启。`cache-enabled: false` 与 Clash 的
+    /// `disable-cache: true` 语义等价，任一为关就关。
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled && !self.disable_cache
+    }
+
+    pub fn independent_cache(&self) -> bool {
+        self.independent_cache
+    }
+
+    pub fn fake_ip_enabled(&self) -> bool {
+        match self.enhanced_mode.as_deref() {
+            Some(mode) => mode.eq_ignore_ascii_case("fake-ip"),
+            None => self.fake_ip_range.is_some(),
+        }
     }
 }
 
@@ -1830,6 +1890,12 @@ pub struct GroupCfg {
     /// 策略组全不可用或空节点时的兜底出站/节点
     #[serde(default)]
     pub fallback: Option<String>,
+    /// 启动时预选成员（select / url-test / fallback）。
+    ///
+    /// 客户端把用户上次选中的节点写进运行配置，内核启动即生效，
+    /// 不必等启动完成后再经控制器选一次节点。
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

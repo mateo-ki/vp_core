@@ -30,6 +30,8 @@ pub struct GroupSpec {
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
     pub fallback: Option<String>,
+    /// 启动预选成员
+    pub default: Option<String>,
     pub disable_udp: bool,
 }
 
@@ -48,6 +50,7 @@ impl GroupSpec {
             filter: None,
             exclude_filter: None,
             fallback: None,
+            default: None,
             disable_udp: false,
         }
     }

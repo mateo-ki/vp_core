@@ -1,3 +1,16 @@
+# 🚀 VP_Core v1.7.14 发布说明 / Release Notes：REALITY 后量子密钥交换 X25519MLKEM768、RSA 验签修复与 Release 构建瘦身
+
+> **"支持 REALITY / uTLS 后量子混合密钥交换 `X25519MLKEM768`（`0x11ec`），修复 TLS 1.3 `CertificateVerify` 对 RSA 证书 SPKI 包装层解析错误导致 VLESS/REALITY 握手失败的缺陷，加固 DER 边界检查与共享点贡献性校验，并优化 Release 产物清单与 CI 执行效率。"**
+
+### 🔐 REALITY / TLS 1.3 协议与配置修复（`vp-transport`, `vp-protocol`, `vp-config`, `vp-dsl`）
+- **支持 `X25519MLKEM768`（`0x11ec`）混合密钥交换（`vp-transport`, `vp-config`, `vp-dsl`, `vp-protocol`）**：为 VLESS / Trojan / AnyTLS 的 `reality-opts` 新增 `support_x25519mlkem768`（兼容 `support-x25519mlkem768` / `supportX25519Mlkem768` / `mlkem` 与 `.vp` `support_x25519mlkem768`）配置与透传；在 uTLS ClientHello 注入 `0x11ec` 密钥共享，完成 `ML-KEM-768` 解封装 + `X25519` 混合共享密钥派生，并保持 REALITY 认证字段兼容 classic `0x001d`。
+- **修复 RSA 证书 `CertificateVerify` 验签失败（`vp-transport`）**：`verify_cert_verify` 改为按 `SPKI` 内层 `BIT STRING` 剥离 `unused-bits` 提取 `RSAPublicKey` 裸 DER 供 `ring::signature::UnparsedPublicKey` 验签（同时为证书链兼容性在 ClientHello 宣告 PKCS#1 v1.5 算法），解决回落站点或目标站点使用 RSA 证书时 VLESS REALITY / TLS 握手报签名验证失败的问题；补齐 `extract_spki` / `verify_cert_verify` DER 越界/空 `BIT STRING` 防御与 `X25519` `was_contributory()` / ServerHello `key_share` 尾字节校验。
+
+### ⚙️ CI 与 Release 工作流优化（`.github/workflows/`, `scripts/`）
+- **按平台分类下载表格与去重清理**：Release 页面自动生成 Android / Windows / macOS / Linux / OpenWrt 徽章下载表格，清理无版本号重复别名与历史过渡包；CI 补全非代码路径忽略、并发取消及 `macos-15-intel` 队列优化。
+
+---
+
 # 🚀 VP_Core v1.7.13 发布说明 / Release Notes：`.vp` 具名多用户、`IN-USER` 规则与多协议按用户路由
 
 > **"支持在 `.vp` DSL 声明具名多用户（含限速与流量配额）及 `IN-USER` / `inbound.user` 按用户分流，打通 `vmess` / `vless` / `trojan` / `tls-mux` 服务端按用户选路与 QoS 限速，并修复 CEL 会话路由缓存串台与 CSV 规则解析边界缺陷。"**

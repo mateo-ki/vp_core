@@ -1,3 +1,17 @@
+# 🚀 VP_Core v1.7.13 发布说明 / Release Notes：`.vp` 具名多用户、`IN-USER` 规则与多协议按用户路由
+
+> **"支持在 `.vp` DSL 声明具名多用户（含限速与流量配额）及 `IN-USER` / `inbound.user` 按用户分流，打通 `vmess` / `vless` / `trojan` / `tls-mux` 服务端按用户选路与 QoS 限速，并修复 CEL 会话路由缓存串台与 CSV 规则解析边界缺陷。"**
+
+### 👥 多用户声明、按用户路由与 QoS（`vp-dsl`, `vp-protocol`, `vp-app`）
+- **`.vp` 具名多用户语法（`vp-dsl`）**：`inbound server` 的 `users` / `user_configs` 现支持对象列表（`{ name / username, secret / uuid / password, quota_bytes, rate_limit_bps / rate_limit_up }`），支持完整 `.vp` ↔ `VpIr` 无损往返。
+- **`IN-USER` 规则与 Clash CSV 兼容（`vp-dsl`）**：`route { ... }` / `sub_rule { ... }` 同时支持 Clash 单行写法（如 `IN-USER,alice,PROXY`、`IN-PORT,10814,PROXY`、`MATCH,PROXY`）与 CEL 写法（`inbound.user == "alice" => "PROXY"`），正确剥除目标引号并保留正则/子选项逗号。
+- **服务端按用户路由与限速打通（`vp-protocol`, `vp-app`）**：为 `VmessInbound` 接入 `UserManager` 与配额熔断，`vless` / `trojan` / `vmess` / `tls-mux` 服务端 TCP 与 UDP 出站统一注入 `sess.inbound_user` 并经 `Router::pick` 分流及透传用户 `limiter` / `brutal_pacer`（对齐 `ss` / `tuic` / `hysteria2`）；`vmess` TCP 改为拨号成功后再写出加密响应头，避免 `REJECT` 泄漏成功响应帧。
+
+### 🛡️ 路由缓存隔离加固（`vp-rule`, `vp-router`）
+- **修复 CEL 动态会话规则缓存串台**：为 `CompiledExpr` 新增 `uses_session_state()` 并在 `matcher_uses_session` 接入 `Matcher::Expr`，确保使用 `inbound.user`、`inbound`、`inbound.port`、`process.*`、`src.*` 等 CEL 条件时自动关闭按目标共享的确定性路由缓存，防止多用户共用同一路由决策。
+
+---
+
 # 🚀 VP_Core v1.7.12 发布说明 / Release Notes：运行时连接预算、TUN 自愈与 DoH-only 防泄露、配置热重载一致性
 
 > **"合并 PR #12 内核运行时加固：统一连接预算与 UDP 缓冲池复用、TUN 数据面健康恢复/DoH-only 非地址查询防泄露、规则集共享与并行加载提速，以及 DNS/FakeIP/日志热重载一致性与 Android 延迟挂载支持。"**

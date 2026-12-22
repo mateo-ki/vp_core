@@ -1131,7 +1131,6 @@ impl VmessInbound {
         }
         // 客户端 Option 的 ChunkMasking 位决定双向分块长度是否掩码
         let masked = req.option & OPT_CHUNK_MASKING != 0;
-        // 响应头
         let (resp_key, resp_iv) = resp_keys(&req.body_key, &req.body_iv);
         let resp = build_response_header(
             req.resp_auth,
@@ -1139,19 +1138,19 @@ impl VmessInbound {
             &resp_iv,
             OPT_CHUNK_STREAM | if masked { OPT_CHUNK_MASKING } else { 0 },
         )?;
-        stream.write_all(&resp).await?;
-        let client = VmessStream {
-            inner: stream,
-            enc: BodyCodec::new(req.security, &resp_key, &resp_iv, masked)?,
-            dec: BodyCodec::new(req.security, &req.body_key, &req.body_iv, masked)?,
-            raw: BytesMut::new(),
-            pending: BytesMut::new(),
-            out: BytesMut::new(),
-            closed: false,
-            resp_header: None,
-            packet: req.cmd == CMD_UDP,
-        };
         if req.cmd != CMD_TCP {
+            stream.write_all(&resp).await?;
+            let client = VmessStream {
+                inner: stream,
+                enc: BodyCodec::new(req.security, &resp_key, &resp_iv, masked)?,
+                dec: BodyCodec::new(req.security, &req.body_key, &req.body_iv, masked)?,
+                raw: BytesMut::new(),
+                pending: BytesMut::new(),
+                out: BytesMut::new(),
+                closed: false,
+                resp_header: None,
+                packet: req.cmd == CMD_UDP,
+            };
             // Mux → XUDP（流模式分块）；发往 packetaddr 魔法地址 → packetaddr；否则一块一个数据报
             let framing = if req.cmd == CMD_MUX {
                 PacketFraming::xudp_server()
@@ -1181,6 +1180,18 @@ impl VmessInbound {
         let (res, rule_tag, chain_tag) =
             crate::pick_tcp_route(ctx, &mut sess, matched_user.as_ref()).await;
         let remote = res.outbound.connect_stream(&sess, &req.dst).await?;
+        stream.write_all(&resp).await?;
+        let client = VmessStream {
+            inner: stream,
+            enc: BodyCodec::new(req.security, &resp_key, &resp_iv, masked)?,
+            dec: BodyCodec::new(req.security, &req.body_key, &req.body_iv, masked)?,
+            raw: BytesMut::new(),
+            pending: BytesMut::new(),
+            out: BytesMut::new(),
+            closed: false,
+            resp_header: None,
+            packet: false,
+        };
         let meta = vp_core::conn_table::ConnMeta {
             id: sess.id,
             inbound: self.tag.clone(),
@@ -1194,13 +1205,15 @@ impl VmessInbound {
             chain: Some(chain_tag.into()),
             start: vp_common::now_millis(),
         };
+        let limiter = matched_user.as_ref().and_then(|u| u.limiter.clone());
+        let brutal = matched_user.as_ref().and_then(|u| u.brutal_pacer.clone());
         let hook = RelayHook {
             table: Some(ctx.conns.clone()),
             meta: Some(meta),
             stats: Some(ctx.stats.clone()),
             user: matched_user,
-            limiter: None,
-            brutal: None,
+            limiter,
+            brutal,
         };
         tokio::spawn(async move {
             let _ = relay(Box::new(client), remote, hook).await;

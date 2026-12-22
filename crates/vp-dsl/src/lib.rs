@@ -1043,9 +1043,10 @@ inbound server "vless-in-1" vless {
 }
 
 route {
-    IN-USER,alice,PROXY
+    IN-USER,"alice","PROXY"
     IN-USER,carol => "PROXY"
     IN-PORT,10814,PROXY
+    DOMAIN-REGEX,'^api\d{1,2}\.example\.com$',PROXY
     inbound.user == "bob" => "DIRECT"
     _ => "REJECT"
 }
@@ -1077,6 +1078,11 @@ route {
             ir.routes[2].payload,
             vp_ir::RulePayload::InPort(vec![(10814, 10814)])
         );
+        assert_eq!(
+            ir.routes[3].payload,
+            vp_ir::RulePayload::DomainRegex(r"^api\d{1,2}\.example\.com$".into())
+        );
+        assert_eq!(ir.routes[3].target, "PROXY");
 
         let dsl = ir_to_dsl(&ir);
         assert!(dsl.contains("inbound.user == \"alice\""), "{dsl}");

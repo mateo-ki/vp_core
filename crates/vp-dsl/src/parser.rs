@@ -319,23 +319,46 @@ impl<'a> Parser<'a> {
         if !is_legacy_clash_rule {
             return None;
         }
+        let strip_quotes = |s: &str| -> String {
+            let t = s.trim();
+            if t.len() >= 2
+                && ((t.starts_with('"') && t.ends_with('"'))
+                    || (t.starts_with('\'') && t.ends_with('\'')))
+            {
+                t[1..t.len() - 1].trim().to_string()
+            } else {
+                t.to_string()
+            }
+        };
         let (condition, target, no_resolve) = if kind == "MATCH" {
-            if parts.len() != 2 || parts[1].is_empty() {
+            if parts.len() != 2 {
                 return None;
             }
-            ("_".to_string(), parts[1].to_string(), false)
+            let target = strip_quotes(parts[1]);
+            if target.is_empty() {
+                return None;
+            }
+            ("_".to_string(), target, false)
         } else {
-            if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() {
+            if parts.len() < 3 {
                 return None;
             }
-            let nr = parts
-                .get(3)
-                .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
-            (
-                format!("{},{}", parts[0], parts[1]),
-                parts[2].to_string(),
-                nr,
-            )
+            let (end_idx, nr) = if parts.len() >= 4
+                && strip_quotes(parts[parts.len() - 1]).eq_ignore_ascii_case("no-resolve")
+            {
+                (parts.len() - 1, true)
+            } else {
+                (parts.len(), false)
+            };
+            if end_idx < 3 {
+                return None;
+            }
+            let target = strip_quotes(parts[end_idx - 1]);
+            let val = parts[1..end_idx - 1].join(",");
+            if val.trim().is_empty() || target.is_empty() {
+                return None;
+            }
+            (format!("{},{}", parts[0], val.trim()), target, nr)
         };
         self.pos += count;
         Some(RouteRuleAst {

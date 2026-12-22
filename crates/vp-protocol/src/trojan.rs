@@ -371,13 +371,15 @@ impl TrojanInbound {
                     chain: Some(chain_tag.into()),
                     start: vp_common::now_millis(),
                 };
+                let limiter = user.as_ref().and_then(|u| u.limiter.clone());
+                let brutal = user.as_ref().and_then(|u| u.brutal_pacer.clone());
                 let hook = RelayHook {
                     table: Some(ctx.conns.clone()),
                     meta: Some(meta),
                     stats: Some(ctx.stats.clone()),
                     user,
-                    limiter: None,
-                    brutal: None,
+                    limiter,
+                    brutal,
                 };
                 let client: Box<dyn ProxyStream> = Box::new(stream);
                 tokio::spawn(async move {

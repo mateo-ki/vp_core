@@ -298,6 +298,7 @@ fn matcher_uses_session(m: &Matcher) -> bool {
         Matcher::Port { src: true, .. } => true,
         // 经典规则集内容不可静态判定（可能含 SRC 类条目），保守视为依赖
         Matcher::RuleSetClassical(_) => true,
+        Matcher::Expr(e) => e.uses_session_state(),
         Matcher::Logic { subs, .. } => subs.iter().any(matcher_uses_session),
         Matcher::SubRules(list) => list.iter().any(|r| matcher_uses_session(&r.matcher)),
         _ => false,
@@ -1743,5 +1744,20 @@ mod tests {
         // 4. 内网 IP -> DIRECT
         let c_internal = ctx(None, Some("10.1.2.3".parse().unwrap()));
         assert_eq!(e.r#match(&c_internal).unwrap().target, "DIRECT");
+    }
+
+    #[test]
+    fn test_cel_inbound_user_marks_engine_uses_session_state() {
+        let cel_user = engine(&[r#"EXPR,(inbound.user == "alice"),PROXY"#, "MATCH,DIRECT"]);
+        assert!(cel_user.uses_session_state());
+
+        let cel_inbound = engine(&[r#"EXPR,(inbound == "vm-in"),PROXY"#, "MATCH,DIRECT"]);
+        assert!(cel_inbound.uses_session_state());
+
+        let cel_static = engine(&[
+            r#"EXPR,(host.endsWith(".google.com")),PROXY"#,
+            "MATCH,DIRECT",
+        ]);
+        assert!(!cel_static.uses_session_state());
     }
 }

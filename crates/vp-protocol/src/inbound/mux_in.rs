@@ -297,13 +297,15 @@ impl TlsMuxInbound {
                         chain: Some(chain_tag.into()),
                         start: vp_common::now_millis(),
                     };
+                    let limiter = user.as_ref().and_then(|u| u.limiter.clone());
+                    let brutal = user.as_ref().and_then(|u| u.brutal_pacer.clone());
                     let hook = RelayHook {
                         table: Some(ctx.conns.clone()),
                         meta: Some(meta),
                         stats: Some(ctx.stats.clone()),
                         user,
-                        limiter: None,
-                        brutal: None,
+                        limiter,
+                        brutal,
                     };
                     // 请求头后的早数据属于上行载荷，放回读取侧（vision 时是填充帧，必须经 VisionStream 解码）
                     let plain_stream =
@@ -407,13 +409,15 @@ impl TlsMuxInbound {
                             chain: Some(chain_tag.into()),
                             start: vp_common::now_millis(),
                         };
+                        let limiter = user.as_ref().and_then(|u| u.limiter.clone());
+                        let brutal = user.as_ref().and_then(|u| u.brutal_pacer.clone());
                         let hook = RelayHook {
                             table: Some(ctx.conns.clone()),
                             meta: Some(meta),
                             stats: Some(ctx.stats.clone()),
                             user,
-                            limiter: None,
-                            brutal: None,
+                            limiter,
+                            brutal,
                         };
                         let client: Box<dyn ProxyStream> = Box::new(client_stream);
                         tokio::spawn(async move {

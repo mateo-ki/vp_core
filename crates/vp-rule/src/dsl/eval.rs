@@ -224,6 +224,31 @@ impl CompiledExpr {
             _ => false,
         }
     }
+
+    /// 静态推导：子表达式是否依赖每连接动态特征（入站标识/端口/用户、进程、源地址/端口）。
+    /// 若依赖，则 Router 必须禁用仅按 `(network, dst.host, dst.port)` 索引的确定性路由缓存。
+    pub fn uses_session_state(&self) -> bool {
+        match self {
+            CompiledExpr::InboundEq(_)
+            | CompiledExpr::InboundIn(_)
+            | CompiledExpr::InboundPortEq(_)
+            | CompiledExpr::InboundPortIn(_)
+            | CompiledExpr::InboundUserEq(_)
+            | CompiledExpr::ProcessNameEq(_)
+            | CompiledExpr::ProcessNameIn(_)
+            | CompiledExpr::ProcessPathEndsWith(_)
+            | CompiledExpr::ProcessPathContains(_)
+            | CompiledExpr::SrcPortEq(_)
+            | CompiledExpr::SrcPortIn(_)
+            | CompiledExpr::SrcIpIn(_)
+            | CompiledExpr::SrcIpEq(_) => true,
+            CompiledExpr::And(subs) | CompiledExpr::Or(subs) => {
+                subs.iter().any(|s| s.uses_session_state())
+            }
+            CompiledExpr::Not(sub) => sub.uses_session_state(),
+            _ => false,
+        }
+    }
 }
 
 fn match_process_name(process: &str, target: &str) -> bool {

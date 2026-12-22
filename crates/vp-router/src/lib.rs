@@ -1023,4 +1023,69 @@ mod tests {
         assert_eq!(trace.final_outbound.name, "P1");
         assert!(trace.decision_chain.contains("-> P1"));
     }
+
+    #[tokio::test]
+    async fn cel_inbound_user_bypasses_route_cache_across_users() {
+        let mut outbounds: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+        outbounds.insert(
+            "P1".into(),
+            Arc::new(CountingOutbound {
+                name: "P1".into(),
+                connects: AtomicUsize::new(0),
+            }),
+        );
+        outbounds.insert(
+            "DIRECT".into(),
+            Arc::new(CountingOutbound {
+                name: "DIRECT".into(),
+                connects: AtomicUsize::new(0),
+            }),
+        );
+        outbounds.insert(
+            "REJECT".into(),
+            Arc::new(CountingOutbound {
+                name: "REJECT".into(),
+                connects: AtomicUsize::new(0),
+            }),
+        );
+
+        let rules = vp_rule::compile(
+            &[
+                r#"EXPR,(inbound.user == "alice"),P1"#.to_string(),
+                "MATCH,DIRECT".to_string(),
+            ],
+            &vp_rule::CompileEnv {
+                is_known_target: &|_| true,
+                geosite: &None,
+                #[cfg(feature = "geoip")]
+                geoip: &None,
+                #[cfg(feature = "geoip")]
+                asn: &None,
+                providers: &HashMap::new(),
+                sub_rules: &HashMap::new(),
+            },
+        )
+        .unwrap();
+
+        let r = Router::build(RouterSpec {
+            outbounds,
+            groups: vec![],
+            dialers: HashMap::new(),
+            rules,
+            mode: Mode::Rule,
+            dns: Arc::new(Resolver::system()),
+            ipv6: false,
+            start_health_checks: false,
+        })
+        .unwrap();
+
+        assert!(!r.route_cache_enabled);
+        let dst = DstAddr::new("same.example.com", 443);
+        let sess_alice =
+            Session::new_tcp("vl-in".into(), None, dst.clone()).with_inbound_user("alice");
+        let sess_bob = Session::new_tcp("vl-in".into(), None, dst).with_inbound_user("bob");
+
+        assert_eq!(&*r.pick(&sess_alice).await.via, "P1");
+        assert_eq!(&*r.pick(&sess_bob).await.via, "DIRECT");
+    }
 }

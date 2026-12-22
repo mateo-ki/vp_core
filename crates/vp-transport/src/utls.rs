@@ -719,6 +719,9 @@ fn parse_server_hello(msg: &[u8]) -> Result<ServerHello> {
                 let group = k.u16()?;
                 let plen = k.u16()? as usize;
                 let point = k.take(plen)?;
+                if !k.done() {
+                    return Err(Error::Proto("utls: ServerHello key_share 存在多余尾字节"));
+                }
                 if group == GROUP_X25519 || group == GROUP_X25519_MLKEM768 {
                     peer_group = group;
                     peer_share = Some(point.to_vec());
@@ -822,7 +825,9 @@ fn extract_spki(cert: &CertificateDer<'_>) -> Result<Vec<u8>> {
     if tag != 0x30 {
         return Err(Error::Proto("utls: DER 首元素非 SEQ"));
     }
-    let tbs = &body[hl2..hl2 + tbs_len];
+    let tbs = body
+        .get(hl2..hl2.saturating_add(tbs_len))
+        .ok_or(Error::Proto("utls: TBS 截断"))?;
     // tbs 元素：[0] version（可选）、serial、sigAlg、issuer、validity、subject、spki
     let mut pos = 0usize;
     let mut spki: Option<Vec<u8>> = None;
@@ -881,18 +886,35 @@ fn verify_cert_verify(
             return Err(Error::Proto("utls: SPKI 首元素非 SEQ"));
         }
         let mut pos = h;
-        let end = h + l;
+        let end = h
+            .checked_add(l)
+            .ok_or(Error::Proto("utls: SPKI 长度溢出"))?;
+        if end > spki.len() {
+            return Err(Error::Proto("utls: SPKI 截断"));
+        }
         let mut bits: Option<(usize, usize)> = None; // (内容起始, 长度)
         while pos < end {
             let (t2, h2, l2) = spki_header(&spki, pos)?;
+            let next = pos
+                .checked_add(h2)
+                .and_then(|v| v.checked_add(l2))
+                .ok_or(Error::Proto("utls: SPKI 元素长度溢出"))?;
+            if next > end {
+                return Err(Error::Proto("utls: SPKI 元素越界"));
+            }
             if t2 == 0x03 {
+                if l2 < 1 {
+                    return Err(Error::Proto("utls: SPKI BIT STRING 为空"));
+                }
                 // 跳过 1 字节 unused-bits
                 bits = Some((pos + h2 + 1, l2 - 1));
             }
-            pos += h2 + l2;
+            pos = next;
         }
         let (s, n) = bits.ok_or(Error::Proto("utls: SPKI 缺 BIT STRING"))?;
-        spki[s..s + n].to_vec()
+        spki.get(s..s + n)
+            .ok_or(Error::Proto("utls: SPKI BIT STRING 越界"))?
+            .to_vec()
     };
     UnparsedPublicKey::new(alg, key)
         .verify(message, sig)
@@ -1088,6 +1110,9 @@ where
                 .try_into()
                 .map_err(|_| Error::Proto("utls: X25519MLKEM768 x25519 份额截断"))?;
             let x_ss = pq_priv.diffie_hellman(&x25519_dalek::PublicKey::from(peer_x_arr));
+            if !x_ss.was_contributory() {
+                return Err(Error::Proto("utls: X25519 对端公钥为低阶无效点"));
+            }
             let mut combined = Vec::with_capacity(64);
             combined.extend_from_slice(pq_ss.as_slice());
             combined.extend_from_slice(x_ss.as_bytes());
@@ -1099,7 +1124,11 @@ where
                 .try_into()
                 .map_err(|_| Error::Proto("utls: peer_share 必须为 32 字节"))?;
             let peer_pub = x25519_dalek::PublicKey::from(peer_share_arr);
-            ch.priv_key.diffie_hellman(&peer_pub).as_bytes().to_vec()
+            let x_ss = ch.priv_key.diffie_hellman(&peer_pub);
+            if !x_ss.was_contributory() {
+                return Err(Error::Proto("utls: X25519 对端公钥为低阶无效点"));
+            }
+            x_ss.as_bytes().to_vec()
         }
     };
     let zeros = vec![0u8; suite.hash_len];
@@ -2782,5 +2811,28 @@ mod tests {
             verify_cert_verify(&cert, 0x0804, &sig, b"tampered-message").is_err(),
             "篡改消息后 RSA-PSS 验签必须拒绝"
         );
+    }
+
+    #[test]
+    fn malformed_cert_der_returns_err_without_panic() {
+        // 截断的 TBS 长度
+        let trunc_tbs = CertificateDer::from(vec![0x30, 0x04, 0x30, 0x10, 0x02, 0x01]);
+        assert!(verify_cert_verify(&trunc_tbs, 0x0804, &[0u8; 256], b"msg").is_err());
+
+        // 空 BIT STRING（length = 0）在 SPKI 中，不应下溢或越界 panic
+        let empty_bit_str_cert = CertificateDer::from(vec![
+            0x30, 0x18, // Certificate SEQ
+            0x30, 0x16, // TBSCertificate SEQ
+            0x02, 0x01, 0x01, // serial
+            0x30, 0x00, // sigAlg
+            0x30, 0x00, // issuer
+            0x30, 0x00, // validity
+            0x30, 0x00, // subject
+            0x30, 0x06, // SPKI SEQ
+            0x30, 0x00, // alg SEQ
+            0x03, 0x00, // empty BIT STRING (l2 = 0)
+            0x30, 0x00, // outer extra padding
+        ]);
+        assert!(verify_cert_verify(&empty_bit_str_cert, 0x0804, &[0u8; 256], b"msg").is_err());
     }
 }

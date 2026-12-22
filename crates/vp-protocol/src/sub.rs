@@ -311,6 +311,7 @@ fn push_reality_fields(f: &mut Vec<(String, String)>, p: &HashMap<String, String
     let mlkem_raw = p
         .get("support-x25519mlkem768")
         .or_else(|| p.get("support_x25519mlkem768"))
+        .or_else(|| p.get("supportX25519Mlkem768"))
         .or_else(|| p.get("mlkem"))
         .map(|v| v.trim().to_ascii_lowercase());
     if matches!(mlkem_raw.as_deref(), Some("1" | "true" | "yes")) {

@@ -124,6 +124,24 @@ fn ws_config(opts: &Option<WsOpts>) -> Option<WsConfig> {
 }
 
 /// 从协议配置字段提取传输配置
+pub(crate) async fn pick_tcp_route(
+    ctx: &vp_core::inbound::InboundCtx,
+    sess: &mut vp_core::session::Session,
+    user: Option<&Arc<vp_core::UserAccount>>,
+) -> (vp_core::router::Resolution, Option<String>, String) {
+    if let Some(u) = user {
+        sess.inbound_user = Some(u.username.clone());
+    }
+    let res = ctx.router.pick(sess).await;
+    let rule_tag = res.rule.as_ref().map(|r| r.rule.clone());
+    let chain_tag = if res.outbound.name() != res.via.as_ref() {
+        format!("{}[{}]", res.via, res.outbound.name())
+    } else {
+        res.outbound.name().to_string()
+    };
+    (res, rule_tag, chain_tag)
+}
+
 pub fn transport_of(
     tls: bool,
     server_name: &Option<String>,
@@ -765,6 +783,29 @@ pub(crate) mod test_support {
                 via: "DIRECT".into(),
                 rule: None,
             }
+        }
+    }
+
+    pub struct RecordingRouter {
+        pub recorded_users: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl RecordingRouter {
+        pub fn new() -> Self {
+            Self {
+                recorded_users: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RouterTrait for RecordingRouter {
+        async fn pick(&self, sess: &Session) -> Resolution {
+            self.recorded_users
+                .lock()
+                .unwrap()
+                .push(sess.inbound_user.as_deref().map(ToString::to_string));
+            NoopRouter().pick(sess).await
         }
     }
 

@@ -20,9 +20,7 @@ use crate::uot::{
     PACKET_ADDR_MAGIC, PacketFraming, StreamPacketConn, UdpEgress, UdpEncoding, xudp_dst,
 };
 
-use crate::direct::DirectOutbound;
 use crate::vless_vision::{VISION_FLOW_BYTES, VisionStream};
-use vp_dns::Resolver;
 use vp_transport as transport;
 
 pub(crate) const VERSION: u8 = 0x00;
@@ -406,7 +404,6 @@ pub struct VlessInbound {
     users_by_uuid: std::collections::HashMap<[u8; 16], Arc<vp_core::UserAccount>>,
     user_mgr: Option<Arc<vp_core::UserManager>>,
     gate: Option<Arc<vp_core::InboundGate>>,
-    direct: Arc<DirectOutbound>,
 }
 
 impl VlessInbound {
@@ -468,7 +465,6 @@ impl VlessInbound {
             users_by_uuid,
             user_mgr,
             gate,
-            direct: Arc::new(DirectOutbound::new(Arc::new(Resolver::system()), false)),
         })
     }
 
@@ -611,16 +607,21 @@ impl VlessInbound {
                         } else {
                             PacketFraming::Len(dst.clone())
                         };
-                        let sess = Session::new_udp(self.tag.clone(), Some(src), dst);
-                        let egress = UdpEgress::Fixed(self.direct.clone());
+                        let mut sess = Session::new_udp(self.tag.clone(), Some(src), dst);
+                        if let Some(ref u) = user {
+                            sess.inbound_user = Some(u.username.clone());
+                        }
+                        let egress = UdpEgress::Router(ctx.router.clone());
                         tokio::spawn(async move {
                             let _ = crate::uot::serve_packets(egress, sess, client, framing, user)
                                 .await;
                         });
                         return Ok(());
                     }
-                    let sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
-                    let remote = self.direct.connect_stream(&sess, &dst).await?;
+                    let mut sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
+                    let (res, rule_tag, chain_tag) =
+                        crate::pick_tcp_route(ctx, &mut sess, user.as_ref()).await;
+                    let remote = res.outbound.connect_stream(&sess, &dst).await?;
                     // 响应：如果启用了 vision，回送 [VERSION, 18, VISION_FLOW_BYTES]
                     if is_vision {
                         stream
@@ -642,8 +643,8 @@ impl VlessInbound {
                         src: Some(src.to_string()),
                         process: None,
                         user: user.as_ref().map(|u| u.username.clone()),
-                        rule: None,
-                        chain: Some("vless-server".into()),
+                        rule: rule_tag,
+                        chain: Some(chain_tag.into()),
                         start: vp_common::now_millis(),
                     };
                     let hook = RelayHook {
@@ -1009,5 +1010,82 @@ mod tests {
         };
         tokio::join!(write_fut, read_fut);
         assert_eq!(recv_large, vec![0x42u8; 128 * 1024]);
+    }
+
+    #[tokio::test]
+    async fn vless_inbound_sets_inbound_user_and_picks_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo.accept().await {
+                let mut b = [0u8; 64];
+                if let Ok(n) = s.read(&mut b).await {
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            }
+        });
+
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811".to_string();
+        let mgr = Arc::new(vp_core::UserManager::new());
+        mgr.add_user(Arc::new(vp_core::UserAccount::new(
+            "alice",
+            uuid.clone(),
+            None,
+            None,
+        )));
+        let router = Arc::new(crate::test_support::RecordingRouter::new());
+        let ctx = InboundCtx {
+            router: router.clone(),
+            stats: Arc::new(vp_common::Stats::default()),
+            conns: Arc::new(vp_core::ConnTable::new()),
+        };
+        let server = VlessInbound::with_options(
+            "127.0.0.1",
+            0,
+            "vl-named",
+            std::slice::from_ref(&uuid),
+            None,
+            Some(mgr),
+        )
+        .unwrap();
+        let port = Arc::new(server).start(ctx).await.unwrap();
+        let out = VlessOutbound::new(&VlessCfg {
+            xhttp_opts: None,
+            shadowtls_opts: None,
+            server: "127.0.0.1".into(),
+            port,
+            uuid,
+            flow: None,
+            tls: false,
+            server_name: None,
+            skip_cert_verify: false,
+            client_fingerprint: None,
+            alpn: None,
+            network: None,
+            ws_opts: None,
+            grpc_opts: None,
+            http_opts: None,
+            reality_opts: None,
+            ech_opts: None,
+            udp: false,
+            packet_encoding: None,
+            xudp: false,
+            packet_addr: false,
+            host: None,
+            path: None,
+        })
+        .unwrap();
+        let dst = DstAddr::new("127.0.0.1", echo_addr.port());
+        let sess = Session::new_tcp("t".into(), None, dst.clone());
+        let mut s = out.connect_stream(&sess, &dst).await.unwrap();
+        s.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        assert_eq!(
+            router.recorded_users.lock().unwrap().as_slice(),
+            &[Some("alice".to_string())]
+        );
     }
 }

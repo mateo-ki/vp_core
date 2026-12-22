@@ -16,8 +16,6 @@ use vp_core::{Inbound, Outbound, PacketConn, ProxyStream};
 
 use crate::uot::{PacketFraming, StreamPacketConn, UdpEgress};
 
-use crate::direct::DirectOutbound;
-use vp_dns::Resolver;
 use vp_transport as transport;
 
 const CMD_CONNECT: u8 = 0x01;
@@ -152,7 +150,6 @@ pub struct TrojanInbound {
     users_by_hash: std::collections::HashMap<String, Arc<vp_core::UserAccount>>,
     user_mgr: Option<Arc<vp_core::UserManager>>,
     gate: Option<Arc<vp_core::InboundGate>>,
-    direct: Arc<DirectOutbound>,
 }
 
 impl TrojanInbound {
@@ -217,7 +214,6 @@ impl TrojanInbound {
             users_by_hash,
             user_mgr,
             gate,
-            direct: Arc::new(DirectOutbound::new(Arc::new(Resolver::system()), false)),
         })
     }
 
@@ -345,8 +341,11 @@ impl TrojanInbound {
                 }
                 if cmd == CMD_UDP_ASSOCIATE {
                     // 请求头里的地址只是占位，每个数据报自带目标地址
-                    let sess = Session::new_udp(self.tag.clone(), Some(src), dst);
-                    let egress = UdpEgress::Fixed(self.direct.clone());
+                    let mut sess = Session::new_udp(self.tag.clone(), Some(src), dst);
+                    if let Some(ref u) = user {
+                        sess.inbound_user = Some(u.username.clone());
+                    }
+                    let egress = UdpEgress::Router(ctx.router.clone());
                     tokio::spawn(async move {
                         let framing = PacketFraming::Trojan;
                         let client: Box<dyn ProxyStream> = Box::new(stream);
@@ -355,8 +354,10 @@ impl TrojanInbound {
                     });
                     return Ok(());
                 }
-                let sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
-                let remote = self.direct.connect_stream(&sess, &dst).await?;
+                let mut sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
+                let (res, rule_tag, chain_tag) =
+                    crate::pick_tcp_route(ctx, &mut sess, user.as_ref()).await;
+                let remote = res.outbound.connect_stream(&sess, &dst).await?;
                 let meta = vp_core::conn_table::ConnMeta {
                     id: sess.id,
                     inbound: self.tag.clone(),
@@ -366,8 +367,8 @@ impl TrojanInbound {
                     src: Some(src.to_string()),
                     process: None,
                     user: user.as_ref().map(|u| u.username.clone()),
-                    rule: None,
-                    chain: Some("trojan-server".into()),
+                    rule: rule_tag,
+                    chain: Some(chain_tag.into()),
                     start: vp_common::now_millis(),
                 };
                 let hook = RelayHook {
@@ -567,5 +568,74 @@ mod tests {
         let addr = DstAddr::ip("8.8.8.8".parse().unwrap(), 53);
         let f = PacketFraming::Trojan.encode(&addr, b"ab").unwrap();
         assert_eq!(f, b"\x01\x08\x08\x08\x08\x00\x35\x00\x02\r\nab".to_vec());
+    }
+
+    #[tokio::test]
+    async fn trojan_inbound_sets_inbound_user_and_picks_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo.accept().await {
+                let mut b = [0u8; 64];
+                if let Ok(n) = s.read(&mut b).await {
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            }
+        });
+
+        let mgr = Arc::new(vp_core::UserManager::new());
+        mgr.add_user(Arc::new(vp_core::UserAccount::new(
+            "bob", "pw-bob", None, None,
+        )));
+        let router = Arc::new(crate::test_support::RecordingRouter::new());
+        let ctx = InboundCtx {
+            router: router.clone(),
+            stats: Arc::new(vp_common::Stats::default()),
+            conns: Arc::new(vp_core::ConnTable::new()),
+        };
+        let server = TrojanInbound::with_options(
+            "127.0.0.1",
+            0,
+            "tr-named",
+            &["pw-bob".to_string()],
+            None,
+            Some(mgr),
+        )
+        .unwrap();
+        let port = Arc::new(server).start(ctx).await.unwrap();
+        let out = TrojanOutbound::new(&TrojanCfg {
+            xhttp_opts: None,
+            shadowtls_opts: None,
+            server: "127.0.0.1".into(),
+            port,
+            password: "pw-bob".into(),
+            tls: false,
+            server_name: None,
+            skip_cert_verify: false,
+            client_fingerprint: None,
+            alpn: None,
+            network: None,
+            ws_opts: None,
+            grpc_opts: None,
+            http_opts: None,
+            reality_opts: None,
+            ech_opts: None,
+            udp: false,
+            host: None,
+            path: None,
+        })
+        .unwrap();
+        let dst = DstAddr::new("127.0.0.1", echo_addr.port());
+        let sess = Session::new_tcp("t".into(), None, dst.clone());
+        let mut s = out.connect_stream(&sess, &dst).await.unwrap();
+        s.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        assert_eq!(
+            router.recorded_users.lock().unwrap().as_slice(),
+            &[Some("bob".to_string())]
+        );
     }
 }

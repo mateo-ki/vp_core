@@ -155,26 +155,7 @@ pub fn lower_to_ir(blocks: Vec<Block>) -> Result<VpIr, String> {
                             .and_then(|v| v.as_str())
                             .map(ToString::to_string);
 
-                        let users = if let Some(us) = map.get("users").and_then(|v| v.as_str_list())
-                        {
-                            us.into_iter()
-                                .map(|sec| ServerUserSpec {
-                                    username: String::new(),
-                                    secret: sec,
-                                    quota_bytes: None,
-                                    rate_limit_bps: None,
-                                })
-                                .collect()
-                        } else if let Some(pass) = map.get("password").and_then(|v| v.as_str()) {
-                            vec![ServerUserSpec {
-                                username: String::new(),
-                                secret: pass.to_string(),
-                                quota_bytes: None,
-                                rate_limit_bps: None,
-                            }]
-                        } else {
-                            Vec::new()
-                        };
+                        let users = parse_server_users(&map)?;
 
                         inbounds.push(InboundSpec::Server(Box::new(ServerInboundSpec {
                             name: server_name,
@@ -249,6 +230,108 @@ pub fn lower_to_ir(blocks: Vec<Block>) -> Result<VpIr, String> {
         services,
         security,
     })
+}
+
+fn parse_server_user_entry(val: &DslValue) -> Result<ServerUserSpec, String> {
+    match val {
+        DslValue::Str(s) => Ok(ServerUserSpec {
+            username: String::new(),
+            secret: s.clone(),
+            quota_bytes: None,
+            rate_limit_bps: None,
+        }),
+        DslValue::Int(i) => Ok(ServerUserSpec {
+            username: String::new(),
+            secret: i.to_string(),
+            quota_bytes: None,
+            rate_limit_bps: None,
+        }),
+        DslValue::Map(entries) => {
+            let um: HashMap<String, DslValue> = entries.iter().cloned().collect();
+            let username = um
+                .get("name")
+                .or_else(|| um.get("username"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let secret = um
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    let uuid = um
+                        .get("uuid")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let pass = um
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (uuid, pass) {
+                        (Some(u), Some(p)) => Some(format!("{u}:{p}")),
+                        (Some(u), None) => Some(u.to_string()),
+                        (None, Some(p)) => Some(p.to_string()),
+                        (None, None) => None,
+                    }
+                })
+                .ok_or_else(|| {
+                    "inbound server users 条目缺少 secret / uuid / password".to_string()
+                })?;
+            let quota_bytes = um
+                .get("quota_bytes")
+                .or_else(|| um.get("quota-bytes"))
+                .and_then(|v| v.as_u64());
+            let rate_limit_bps = um
+                .get("rate_limit_bps")
+                .or_else(|| um.get("rate-limit-bps"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    um.get("rate_limit_up")
+                        .or_else(|| um.get("rate-limit-up"))
+                        .and_then(|v| v.as_u64())
+                        .map(|mbps| mbps.saturating_mul(1_000_000))
+                });
+            Ok(ServerUserSpec {
+                username,
+                secret,
+                quota_bytes,
+                rate_limit_bps,
+            })
+        }
+        other => Err(format!("inbound server users 列表项类型不支持: {other:?}")),
+    }
+}
+
+fn parse_server_users(map: &HashMap<String, DslValue>) -> Result<Vec<ServerUserSpec>, String> {
+    let mut users = Vec::new();
+    for key in ["users", "user_configs", "user-configs"] {
+        if let Some(val) = map.get(key) {
+            match val {
+                DslValue::List(items) => {
+                    for item in items {
+                        users.push(parse_server_user_entry(item)?);
+                    }
+                }
+                single => users.push(parse_server_user_entry(single)?),
+            }
+        }
+    }
+    if users.is_empty() {
+        if let Some(pass) = map.get("password").and_then(|v| v.as_str()) {
+            users.push(ServerUserSpec {
+                username: String::new(),
+                secret: pass.to_string(),
+                quota_bytes: None,
+                rate_limit_bps: None,
+            });
+        }
+    }
+    Ok(users)
 }
 
 fn parse_listen_addr(
@@ -1498,6 +1581,35 @@ fn lower_security(props: Vec<(String, DslValue)>) -> Result<SecuritySpec, String
     })
 }
 
+fn parse_dsl_port_ranges(spec: &str) -> Result<Vec<(u16, u16)>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split('/').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            let lo = a
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("IN-PORT 端口范围起始非法: '{part}'"))?;
+            let hi = b
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("IN-PORT 端口范围结束非法: '{part}'"))?;
+            if lo > hi {
+                return Err(format!("IN-PORT 端口范围倒置: '{part}'"));
+            }
+            ranges.push((lo, hi));
+        } else {
+            let p = part
+                .parse::<u16>()
+                .map_err(|_| format!("IN-PORT 端口非法: '{part}'"))?;
+            ranges.push((p, p));
+        }
+    }
+    if ranges.is_empty() {
+        return Err("IN-PORT 缺少有效端口".to_string());
+    }
+    Ok(ranges)
+}
+
 fn lower_route_rule(r: RouteRuleAst) -> Result<RouteRuleSpec, String> {
     let cond = r.condition.trim();
     let target = r.target;
@@ -1512,7 +1624,7 @@ fn lower_route_rule(r: RouteRuleAst) -> Result<RouteRuleSpec, String> {
         });
     }
 
-    // 2. Legacy Clash style condition, e.g. "DOMAIN-SUFFIX, google.com"
+    // 2. Legacy Clash style condition, e.g. "DOMAIN-SUFFIX, google.com" or "IN-USER, alice"
     if let Some((kind, val)) = cond.split_once(',') {
         let kind = kind.trim().to_ascii_uppercase();
         let val = val.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -1525,10 +1637,20 @@ fn lower_route_rule(r: RouteRuleAst) -> Result<RouteRuleSpec, String> {
                 cidr: val,
                 src: false,
             },
+            "SRC-IP-CIDR" => RulePayload::IpCidr {
+                cidr: val,
+                src: true,
+            },
             "GEOIP" => RulePayload::GeoIp(val),
             "GEOSITE" => RulePayload::GeoSite(val),
             "PROCESS-NAME" => RulePayload::ProcessName(val),
+            "PROCESS-PATH" => RulePayload::ProcessPath(val),
+            "IN-NAME" | "IN-TAG" | "IN-TYPE" => RulePayload::Inbound(val),
+            "IN-USER" => RulePayload::InUser(val),
+            "IN-PORT" => RulePayload::InPort(parse_dsl_port_ranges(&val)?),
             "NETWORK" => RulePayload::Network(val),
+            "RULE-SET" => RulePayload::RuleSet(val),
+            "SUB-RULE" => RulePayload::SubRule(val),
             _ => RulePayload::Cel(cond.to_string()),
         };
         return Ok(RouteRuleSpec {

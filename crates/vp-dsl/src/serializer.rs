@@ -146,12 +146,37 @@ fn serialize_inbound(inbound: &InboundSpec, out: &mut String) {
                 out.push_str(&format!("    ports: \"{}\"\n", escape_str(p)));
             }
             if !s.users.is_empty() {
-                let user_secrets: Vec<String> = s
-                    .users
-                    .iter()
-                    .map(|u| format!("\"{}\"", escape_str(&u.secret)))
-                    .collect();
-                out.push_str(&format!("    users: [{}]\n", user_secrets.join(", ")));
+                let has_named_or_limits = s.users.iter().any(|u| {
+                    !u.username.is_empty() || u.quota_bytes.is_some() || u.rate_limit_bps.is_some()
+                });
+                if has_named_or_limits {
+                    let entries: Vec<String> = s
+                        .users
+                        .iter()
+                        .map(|u| {
+                            let mut kv = Vec::new();
+                            if !u.username.is_empty() {
+                                kv.push(format!("name: \"{}\"", escape_str(&u.username)));
+                            }
+                            kv.push(format!("secret: \"{}\"", escape_str(&u.secret)));
+                            if let Some(q) = u.quota_bytes {
+                                kv.push(format!("quota_bytes: {q}"));
+                            }
+                            if let Some(bps) = u.rate_limit_bps {
+                                kv.push(format!("rate_limit_bps: {bps}"));
+                            }
+                            format!("{{ {} }}", kv.join(", "))
+                        })
+                        .collect();
+                    out.push_str(&format!("    users: [{}]\n", entries.join(", ")));
+                } else {
+                    let user_secrets: Vec<String> = s
+                        .users
+                        .iter()
+                        .map(|u| format!("\"{}\"", escape_str(&u.secret)))
+                        .collect();
+                    out.push_str(&format!("    users: [{}]\n", user_secrets.join(", ")));
+                }
             }
             out.push_str("}\n\n");
         }
@@ -1215,7 +1240,7 @@ fn format_route_rule(r: &RouteRuleSpec) -> String {
         RulePayload::ProcessPath(p) => format!("process.path == \"{}\"", escape_str(p)),
         RulePayload::Network(n) => format!("net == \"{}\"", escape_str(n)),
         RulePayload::Inbound(i) => format!("inbound == \"{}\"", escape_str(i)),
-        RulePayload::InUser(u) => format!("in_user == \"{}\"", escape_str(u)),
+        RulePayload::InUser(u) => format!("inbound.user == \"{}\"", escape_str(u)),
         RulePayload::SubRule(sub) => format!("sub_rule == \"{}\"", escape_str(sub)),
         RulePayload::RuleSet(rs) => format!("rule_set == \"{}\"", escape_str(rs)),
         RulePayload::Port { ranges, src: false } => {
@@ -1254,7 +1279,10 @@ fn format_route_rule(r: &RouteRuleSpec) -> String {
         }
         RulePayload::InPort(ranges) => {
             if ranges.len() == 1 && ranges[0].0 == ranges[0].1 {
-                format!("in_port == {}", ranges[0].0)
+                format!("inbound.port == {}", ranges[0].0)
+            } else if ranges.iter().all(|(a, b)| a == b) {
+                let list: Vec<String> = ranges.iter().map(|(a, _)| a.to_string()).collect();
+                format!("inbound.port in [{}]", list.join(", "))
             } else {
                 let list: Vec<String> = ranges
                     .iter()
@@ -1266,7 +1294,7 @@ fn format_route_rule(r: &RouteRuleSpec) -> String {
                         }
                     })
                     .collect();
-                format!("in_port in [{}]", list.join(", "))
+                format!("IN-PORT,{}", list.join("/"))
             }
         }
         RulePayload::IpAsn { asn, src: false } => format!("dst.asn == {asn}"),

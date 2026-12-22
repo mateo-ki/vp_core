@@ -1030,4 +1030,60 @@ node "hu-node" vless {
         let got = rt.outbounds.iter().find(|o| o.name == "n-meta").unwrap();
         assert_eq!(&ir.outbounds[0], got, "元字段往返不一致\n{dsl}");
     }
+
+    #[test]
+    fn test_named_server_users_and_in_user_roundtrip() {
+        let script = r#"
+inbound server "vless-in-1" vless {
+    listen: "0.0.0.0:10814"
+    users: [
+        { name: "alice", uuid: "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68", quota_bytes: 1073741824, rate_limit_up: 10 },
+        { name: "bob", secret: "11111111-2222-3333-4444-555555555555" }
+    ]
+}
+
+route {
+    IN-USER,alice,PROXY
+    IN-USER,carol => "PROXY"
+    IN-PORT,10814,PROXY
+    inbound.user == "bob" => "DIRECT"
+    _ => "REJECT"
+}
+"#;
+        let ir = parse(script).expect("解析具名多用户与 IN-USER 应当成功");
+        assert_eq!(ir.inbounds.len(), 1);
+        match &ir.inbounds[0] {
+            vp_ir::InboundSpec::Server(s) => {
+                assert_eq!(s.users.len(), 2);
+                assert_eq!(s.users[0].username, "alice");
+                assert_eq!(s.users[0].secret, "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68");
+                assert_eq!(s.users[0].quota_bytes, Some(1_073_741_824));
+                assert_eq!(s.users[0].rate_limit_bps, Some(10_000_000));
+                assert_eq!(s.users[1].username, "bob");
+                assert_eq!(s.users[1].secret, "11111111-2222-3333-4444-555555555555");
+            }
+            other => panic!("expected server inbound, got {other:?}"),
+        }
+        assert_eq!(
+            ir.routes[0].payload,
+            vp_ir::RulePayload::InUser("alice".into())
+        );
+        assert_eq!(ir.routes[0].target, "PROXY");
+        assert_eq!(
+            ir.routes[1].payload,
+            vp_ir::RulePayload::InUser("carol".into())
+        );
+        assert_eq!(
+            ir.routes[2].payload,
+            vp_ir::RulePayload::InPort(vec![(10814, 10814)])
+        );
+
+        let dsl = ir_to_dsl(&ir);
+        assert!(dsl.contains("inbound.user == \"alice\""), "{dsl}");
+        assert!(dsl.contains("inbound.port == 10814"), "{dsl}");
+        assert!(dsl.contains("name: \"alice\""), "{dsl}");
+
+        let roundtrip = parse(&dsl).expect("往返序列化结果应可正常再解析");
+        assert_eq!(ir.inbounds, roundtrip.inbounds);
+    }
 }

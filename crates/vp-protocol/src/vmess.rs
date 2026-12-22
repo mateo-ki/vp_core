@@ -27,8 +27,6 @@ const CMD_MUX: u8 = 0x03;
 use vp_crypto::vmess_kdf as kdf;
 use vp_crypto::{AeadKind, AnyAead};
 
-use crate::direct::DirectOutbound;
-use vp_dns::Resolver;
 use vp_transport as transport;
 
 pub const OPT_CHUNK_STREAM: u8 = 0x01;
@@ -1030,20 +1028,48 @@ pub struct VmessUser {
     pub uuid: String,
 }
 
+struct VmessInboundUser {
+    id: [u8; 16],
+    cmd_key: [u8; 16],
+    account: Option<Arc<vp_core::UserAccount>>,
+}
+
 pub struct VmessInbound {
     bind: String,
     port: u16,
     tag: Arc<str>,
-    users: Vec<([u8; 16], [u8; 16])>, // (uuid, cmd_key)
-    direct: Arc<DirectOutbound>,
+    users: Vec<VmessInboundUser>,
+    user_mgr: Option<Arc<vp_core::UserManager>>,
+    gate: Option<Arc<vp_core::InboundGate>>,
 }
 
 impl VmessInbound {
     pub fn new(bind: &str, port: u16, tag: &str, uuids: &[String]) -> Result<Self> {
-        let mut users = Vec::new();
+        Self::with_gate(bind, port, tag, uuids, None, None)
+    }
+
+    pub fn with_gate(
+        bind: &str,
+        port: u16,
+        tag: &str,
+        uuids: &[String],
+        user_mgr: Option<Arc<vp_core::UserManager>>,
+        gate: Option<Arc<vp_core::InboundGate>>,
+    ) -> Result<Self> {
+        let mut users: Vec<VmessInboundUser> = Vec::new();
         for u in uuids {
             let id = kdf::parse_uuid(u)?;
-            users.push((id, kdf::uuid_to_cmd_key(&id)));
+            if users.iter().any(|existing| existing.id == id) {
+                continue;
+            }
+            let account = user_mgr
+                .as_ref()
+                .and_then(|mgr| mgr.get_user_by_uuid(&id).or_else(|| mgr.get_user(u)));
+            users.push(VmessInboundUser {
+                id,
+                cmd_key: kdf::uuid_to_cmd_key(&id),
+                account,
+            });
         }
         if users.is_empty() {
             return Err(Error::Config("vmess 入站需要至少一个用户".into()));
@@ -1053,7 +1079,8 @@ impl VmessInbound {
             port,
             tag: tag.into(),
             users,
-            direct: Arc::new(DirectOutbound::new(Arc::new(Resolver::system()), false)),
+            user_mgr,
+            gate,
         })
     }
 
@@ -1071,16 +1098,29 @@ impl VmessInbound {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let mut matched: Option<[u8; 16]> = None;
-        for (_, cmd_key) in &self.users {
-            if let Some((ts, _)) = kdf::decode_auth_id(cmd_key, &auth_id) {
+        let mut matched: Option<([u8; 16], Option<Arc<vp_core::UserAccount>>)> = None;
+        for u in &self.users {
+            if let Some((ts, _)) = kdf::decode_auth_id(&u.cmd_key, &auth_id) {
                 if (ts - now).abs() <= kdf::AUTH_WINDOW_SECS {
-                    matched = Some(*cmd_key);
+                    let live_acct = if let Some(mgr) = &self.user_mgr {
+                        mgr.get_user_by_uuid(&u.id).or_else(|| u.account.clone())
+                    } else {
+                        u.account.clone()
+                    };
+                    matched = Some((u.cmd_key, live_acct));
                     break;
                 }
             }
         }
-        let cmd_key = matched.ok_or(Error::Proto("vmess: 用户认证失败"))?;
+        let (cmd_key, matched_user) = matched.ok_or(Error::Proto("vmess: 用户认证失败"))?;
+        if let Some(ref u) = matched_user {
+            if u.is_quota_exceeded() {
+                return Err(Error::Proto("vmess: 用户配额已超限"));
+            }
+        }
+        if let Some(ref g) = self.gate {
+            g.mark_authenticated(src.ip());
+        }
         let plaintext = open_header(&cmd_key, &auth_id, &mut stream).await?;
         let req = parse_request_plaintext(&plaintext)?;
         if !matches!(req.cmd, CMD_TCP | CMD_UDP | CMD_MUX) {
@@ -1120,17 +1160,27 @@ impl VmessInbound {
             } else {
                 PacketFraming::Vmess(req.dst.clone())
             };
-            let sess = Session::new_udp(self.tag.clone(), Some(src), req.dst);
-            let egress = UdpEgress::Fixed(self.direct.clone());
+            let mut sess = Session::new_udp(self.tag.clone(), Some(src), req.dst);
+            if let Some(ref u) = matched_user {
+                sess.inbound_user = Some(u.username.clone());
+            }
+            let egress = UdpEgress::Router(ctx.router.clone());
             tokio::spawn(async move {
-                let _ =
-                    crate::uot::serve_packets(egress, sess, Box::new(client), framing, None).await;
+                let _ = crate::uot::serve_packets(
+                    egress,
+                    sess,
+                    Box::new(client),
+                    framing,
+                    matched_user,
+                )
+                .await;
             });
             return Ok(());
         }
-        // 直连目标
-        let sess = Session::new_tcp(self.tag.clone(), Some(src), req.dst.clone());
-        let remote = self.direct.connect_stream(&sess, &req.dst).await?;
+        let mut sess = Session::new_tcp(self.tag.clone(), Some(src), req.dst.clone());
+        let (res, rule_tag, chain_tag) =
+            crate::pick_tcp_route(ctx, &mut sess, matched_user.as_ref()).await;
+        let remote = res.outbound.connect_stream(&sess, &req.dst).await?;
         let meta = vp_core::conn_table::ConnMeta {
             id: sess.id,
             inbound: self.tag.clone(),
@@ -1139,16 +1189,18 @@ impl VmessInbound {
             dst_port: req.dst.port,
             src: Some(src.to_string()),
             process: None,
-            user: None,
-            rule: None,
-            chain: Some("vmess-server".into()),
+            user: matched_user.as_ref().map(|u| u.username.clone()),
+            rule: rule_tag,
+            chain: Some(chain_tag.into()),
             start: vp_common::now_millis(),
         };
         let hook = RelayHook {
             table: Some(ctx.conns.clone()),
             meta: Some(meta),
             stats: Some(ctx.stats.clone()),
-            ..Default::default()
+            user: matched_user,
+            limiter: None,
+            brutal: None,
         };
         tokio::spawn(async move {
             let _ = relay(Box::new(client), remote, hook).await;
@@ -1183,6 +1235,11 @@ impl Inbound for VmessInbound {
             loop {
                 match listener.accept().await {
                     Ok((stream, src)) => {
+                        if let Some(ref g) = this.gate {
+                            if !g.check_accept(src.ip()) {
+                                continue;
+                            }
+                        }
                         vp_transport::tune(&stream);
                         let this = this.clone();
                         let ctx = ctx.clone();
@@ -1419,5 +1476,83 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(&decoded[0], b"hello vmess chunk 1");
         assert_eq!(&decoded[1], b"second chunk with more data here");
+    }
+
+    #[tokio::test]
+    async fn vmess_inbound_sets_inbound_user_and_picks_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo.accept().await {
+                let mut b = [0u8; 64];
+                if let Ok(n) = s.read(&mut b).await {
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            }
+        });
+
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811".to_string();
+        let mgr = Arc::new(vp_core::UserManager::new());
+        mgr.add_user(Arc::new(vp_core::UserAccount::new(
+            "charlie",
+            uuid.clone(),
+            None,
+            None,
+        )));
+        let router = Arc::new(crate::test_support::RecordingRouter::new());
+        let ctx = InboundCtx {
+            router: router.clone(),
+            stats: Arc::new(vp_common::Stats::default()),
+            conns: Arc::new(vp_core::ConnTable::new()),
+        };
+        let server = VmessInbound::with_gate(
+            "127.0.0.1",
+            0,
+            "vm-named",
+            std::slice::from_ref(&uuid),
+            Some(mgr),
+            None,
+        )
+        .unwrap();
+        let port = Arc::new(server).start(ctx).await.unwrap();
+
+        let out = VmessOutbound::new(&VmessCfg {
+            xhttp_opts: None,
+            shadowtls_opts: None,
+            server: "127.0.0.1".into(),
+            port,
+            uuid,
+            alter_id: 0,
+            cipher: "aes-128-gcm".into(),
+            tls: false,
+            server_name: None,
+            skip_cert_verify: false,
+            client_fingerprint: None,
+            alpn: None,
+            network: None,
+            ws_opts: None,
+            grpc_opts: None,
+            http_opts: None,
+            udp: false,
+            ech_opts: None,
+            packet_encoding: None,
+            xudp: false,
+            packet_addr: false,
+            host: None,
+            path: None,
+        })
+        .unwrap();
+        let dst = DstAddr::ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+        let sess = Session::new_tcp("t".into(), None, dst.clone());
+        let mut s = out.connect_stream(&sess, &dst).await.unwrap();
+        s.write_all(b"vm").await.unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"vm");
+        assert_eq!(
+            router.recorded_users.lock().unwrap().as_slice(),
+            &[Some("charlie".to_string())]
+        );
     }
 }

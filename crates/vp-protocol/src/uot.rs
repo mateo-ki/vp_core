@@ -605,9 +605,10 @@ impl Outbound for UotOutbound {
 // 服务侧
 // ---------------------------------------------------------------------------
 
-/// 服务侧数据报出站：入站分发按路由逐目标选择；协议服务端监听器固定直连
+/// 服务侧数据报出站：入站分发按路由逐目标选择；协议服务端监听器可传 Router 实现 IN-USER 等逐会话选路
 pub enum UdpEgress<'a> {
     Route(&'a InboundCtx),
+    Router(Arc<dyn vp_core::Router>),
     Fixed(Arc<dyn Outbound>),
 }
 
@@ -707,6 +708,7 @@ async fn spawn_session(
     sess.network = vp_core::session::Network::Udp;
     let outbound = match egress {
         UdpEgress::Route(ctx) => ctx.router.pick(sess).await.outbound,
+        UdpEgress::Router(router) => router.pick(sess).await.outbound,
         UdpEgress::Fixed(o) => o.clone(),
     };
     if !outbound.support_udp() {

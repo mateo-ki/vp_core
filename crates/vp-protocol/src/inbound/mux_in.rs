@@ -19,15 +19,13 @@ use vp_common::{Error, Result};
 use vp_core::inbound::InboundCtx;
 use vp_core::session::Session;
 use vp_core::tunnel::{RelayHook, relay};
-use vp_core::{ConnMeta, Inbound, Outbound, PeekedStream, ProxyStream, UserAccount, UserManager};
+use vp_core::{ConnMeta, Inbound, PeekedStream, ProxyStream, UserAccount, UserManager};
 use vp_crypto::vmess_kdf::parse_uuid;
-use vp_dns::Resolver;
 use vp_transport::reality_server::{
     RealityHandshakeResult, RealityServerConfig, reality_server_handshake,
 };
 use vp_transport::tls::tls_acceptor;
 
-use crate::direct::DirectOutbound;
 use crate::trojan::password_hash;
 use crate::vless::{CMD_TCP, VERSION as VLESS_VERSION, decode_request};
 use crate::vless_vision::{VISION_FLOW_BYTES, VisionStream};
@@ -68,7 +66,6 @@ pub struct TlsMuxInbound {
     vless_users_by_uuid: HashMap<[u8; 16], Arc<UserAccount>>,
     user_mgr: Option<Arc<UserManager>>,
     gate: Option<Arc<vp_core::InboundGate>>,
-    direct: Arc<DirectOutbound>,
 }
 
 impl TlsMuxInbound {
@@ -136,7 +133,6 @@ impl TlsMuxInbound {
             vless_users_by_uuid,
             user_mgr: options.user_mgr,
             gate: options.gate,
-            direct: Arc::new(DirectOutbound::new(Arc::new(Resolver::system()), false)),
         })
     }
 
@@ -283,8 +279,10 @@ impl TlsMuxInbound {
                     if let Some(ref g) = self.gate {
                         g.mark_authenticated(src.ip());
                     }
-                    let sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
-                    let remote = self.direct.connect_stream(&sess, &dst).await?;
+                    let mut sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
+                    let (res, rule_tag, chain_tag) =
+                        crate::pick_tcp_route(ctx, &mut sess, user.as_ref()).await;
+                    let remote = res.outbound.connect_stream(&sess, &dst).await?;
 
                     let meta = ConnMeta {
                         id: sess.id,
@@ -295,8 +293,8 @@ impl TlsMuxInbound {
                         src: Some(src.to_string()),
                         process: None,
                         user: user.as_ref().map(|u| u.username.clone()),
-                        rule: None,
-                        chain: Some("tls-mux-vless".into()),
+                        rule: rule_tag,
+                        chain: Some(chain_tag.into()),
                         start: vp_common::now_millis(),
                     };
                     let hook = RelayHook {
@@ -392,8 +390,10 @@ impl TlsMuxInbound {
                         if let Some(ref g) = self.gate {
                             g.mark_authenticated(src.ip());
                         }
-                        let sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
-                        let remote = self.direct.connect_stream(&sess, &dst).await?;
+                        let mut sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
+                        let (res, rule_tag, chain_tag) =
+                            crate::pick_tcp_route(ctx, &mut sess, user.as_ref()).await;
+                        let remote = res.outbound.connect_stream(&sess, &dst).await?;
                         let meta = ConnMeta {
                             id: sess.id,
                             inbound: self.tag.clone(),
@@ -403,8 +403,8 @@ impl TlsMuxInbound {
                             src: Some(src.to_string()),
                             process: None,
                             user: user.as_ref().map(|u| u.username.clone()),
-                            rule: None,
-                            chain: Some("tls-mux-trojan".into()),
+                            rule: rule_tag,
+                            chain: Some(chain_tag.into()),
                             start: vp_common::now_millis(),
                         };
                         let hook = RelayHook {
@@ -636,6 +636,7 @@ mod tests {
     use crate::trojan::TrojanOutbound;
     use crate::vless::VlessOutbound;
     use vp_config::{TrojanCfg, VlessCfg};
+    use vp_core::Outbound;
 
     #[tokio::test]
     async fn test_tls_mux_multiplexing_and_fallback() {

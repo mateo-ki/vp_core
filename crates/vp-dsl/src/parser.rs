@@ -190,6 +190,10 @@ impl<'a> Parser<'a> {
             }
 
             let start_tok = self.peek_token().cloned().ok_or("非预期的文件结束")?;
+            if let Some(csv_rule) = self.try_parse_csv_route_rule(&start_tok) {
+                rules.push(csv_rule);
+                continue;
+            }
             let mut end_span_byte = start_tok.span.1;
             let mut arrow_found = false;
 
@@ -258,6 +262,87 @@ impl<'a> Parser<'a> {
 
         self.expect(TokenKind::RBrace)?;
         Ok(Block::Route { name, rules })
+    }
+
+    /// 兼容用户直接粘贴进 `route { ... }` 块的 Clash 单行 CSV 规则，如：
+    /// `IN-USER,username1,PROXY`、`IP-CIDR,10.0.0.0/8,DIRECT,no-resolve`、`MATCH,PROXY`
+    fn try_parse_csv_route_rule(&mut self, start_tok: &Token) -> Option<RouteRuleAst> {
+        let mut count = 0usize;
+        let mut last_end = start_tok.span.1;
+        while let Some(tok) = self.tokens.get(self.pos + count) {
+            if matches!(
+                tok.kind,
+                TokenKind::RBrace | TokenKind::Eof | TokenKind::Semicolon
+            ) {
+                break;
+            }
+            if count > 0 && self.input[last_end..tok.span.0].contains('\n') {
+                break;
+            }
+            if tok.kind == TokenKind::Arrow {
+                return None;
+            }
+            last_end = tok.span.1;
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let line = self.input[start_tok.span.0..last_end]
+            .trim()
+            .trim_end_matches([',', ';']);
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        let kind = parts.first()?.to_ascii_uppercase();
+        let is_legacy_clash_rule = matches!(
+            kind.as_str(),
+            "MATCH"
+                | "DOMAIN"
+                | "DOMAIN-SUFFIX"
+                | "DOMAIN-KEYWORD"
+                | "DOMAIN-REGEX"
+                | "IP-CIDR"
+                | "IP-CIDR6"
+                | "SRC-IP-CIDR"
+                | "GEOIP"
+                | "GEOSITE"
+                | "PROCESS-NAME"
+                | "PROCESS-PATH"
+                | "IN-NAME"
+                | "IN-TAG"
+                | "IN-TYPE"
+                | "IN-USER"
+                | "IN-PORT"
+                | "NETWORK"
+                | "RULE-SET"
+                | "SUB-RULE"
+        );
+        if !is_legacy_clash_rule {
+            return None;
+        }
+        let (condition, target, no_resolve) = if kind == "MATCH" {
+            if parts.len() != 2 || parts[1].is_empty() {
+                return None;
+            }
+            ("_".to_string(), parts[1].to_string(), false)
+        } else {
+            if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() {
+                return None;
+            }
+            let nr = parts
+                .get(3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+            (
+                format!("{},{}", parts[0], parts[1]),
+                parts[2].to_string(),
+                nr,
+            )
+        };
+        self.pos += count;
+        Some(RouteRuleAst {
+            condition,
+            target,
+            no_resolve,
+        })
     }
 
     fn parse_props(&mut self) -> Result<Vec<(String, DslValue)>, String> {

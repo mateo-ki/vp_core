@@ -3,8 +3,30 @@ name: CI
 on:
   push:
     branches: [ "main" ]
+    paths-ignore:
+      - '**.md'
+      - '**.txt'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/matrix.yml'
+      - 'scripts/build_release_notes.ps1'
+      - 'scripts/matrix/**'
   pull_request:
     branches: [ "main" ]
+    paths-ignore:
+      - '**.md'
+      - '**.txt'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/matrix.yml'
+      - 'scripts/build_release_notes.ps1'
+      - 'scripts/matrix/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-15-intel ]
 
     steps:
       - name: Checkout repository

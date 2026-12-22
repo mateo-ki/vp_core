@@ -335,31 +335,17 @@ jobs:
 
       - name: Extract Release Notes
         id: notes
-        shell: bash
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p release_assets
-          if [ -f "RELEASE_NOTES.md" ]; then
-            python3 -c "
-          import re, sys
-          ver = sys.argv[1]
-          with open('RELEASE_NOTES.md', 'r', encoding='utf-8') as f:
-              content = f.read()
-          pattern = r'(?ms)(^#[ \t]+[^\r\n]*?\bv' + re.escape(ver) + r'\b[^\r\n]*\r?\n.*?)(?=\r?\n---\r?\n|\Z)'
-          m = re.search(pattern, content)
-          if m:
-              with open('release_assets/release_notes.md', 'w', encoding='utf-8') as out:
-                  out.write(m.group(1).strip())
-              print('Extracted release notes for v' + ver)
-          else:
-              print('No matching notes found for v' + ver)
-          " "$VERSION"
-          fi
-          if [ -s "release_assets/release_notes.md" ]; then
-            echo "has_notes=true" >> $GITHUB_OUTPUT
-          else
-            echo "has_notes=false" >> $GITHUB_OUTPUT
-          fi
+          & "scripts/build_release_notes.ps1" -Tag $env:TAG -Repo $env:REPO -OutFile "release_assets/release_notes.md"
+          if ((Test-Path "release_assets/release_notes.md") -and ((Get-Item "release_assets/release_notes.md").Length -gt 0)) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "has_notes=true"
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "has_notes=false"
+          }
 
       - name: Download all built artifacts
         uses: actions/download-artifact@v4

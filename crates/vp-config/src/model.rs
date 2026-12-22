@@ -1261,6 +1261,14 @@ pub struct RealityOpts {
     pub short_id: Option<String>,
     #[serde(alias = "spider-x", alias = "spiderX", alias = "spx", default)]
     pub spider_x: Option<String>,
+    #[serde(
+        alias = "support-x25519mlkem768",
+        alias = "support_x25519mlkem768",
+        alias = "supportX25519Mlkem768",
+        default,
+        deserialize_with = "de_bool_lenient"
+    )]
+    pub support_x25519mlkem768: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

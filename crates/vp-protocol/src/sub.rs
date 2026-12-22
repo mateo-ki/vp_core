@@ -95,6 +95,11 @@ impl SubNode {
                     out.push_str(&format!("\n      spider-x: {spx}"));
                 }
             }
+            if let Some((_, mlkem)) = self.fields.iter().find(|(k, _)| k == "__reality_mlkem") {
+                if mlkem == "true" {
+                    out.push_str("\n      support-x25519mlkem768: true");
+                }
+            }
         }
         // ech-opts 块（若存在）：分享链接 `ech=<查询名>+<DoH URL>` 或节点自带 config
         if let Some((_, qname)) = self.fields.iter().find(|(k, _)| k == "__ech_qname") {
@@ -240,21 +245,7 @@ fn parse_vless(rest: &str) -> Result<SubNode> {
         f.push(("skip-cert-verify".into(), "true".into()));
     }
     if is_reality {
-        if let Some(pbk) = p.get("pbk").or_else(|| p.get("publicKey")) {
-            f.push(("__reality_pbk".into(), q(pbk)));
-        }
-        if let Some(sid) = p.get("sid").or_else(|| p.get("shortId")) {
-            f.push(("__reality_sid".into(), q(sid)));
-        }
-        if let Some(spx) = p.get("spx").or_else(|| p.get("spiderX")) {
-            f.push(("__reality_spx".into(), q(spx)));
-        }
-        let fp = p
-            .get("fp")
-            .or_else(|| p.get("fingerprint"))
-            .cloned()
-            .unwrap_or_else(|| "chrome".into());
-        f.push(("client-fingerprint".into(), fp));
+        push_reality_fields(&mut f, &p);
     }
     push_ech_fields(&mut f, &p);
     f.push(("network".into(), network.clone()));
@@ -307,6 +298,32 @@ fn finish_ws(mut f: Vec<(String, String)>, p: &HashMap<String, String>) -> Resul
 ///   `cloudflare-ech.com+https://dns.alidns.com/dns-query`）；
 /// - 可 base64 解码的裸 ECHConfigList；
 /// - 仅查询名。
+fn push_reality_fields(f: &mut Vec<(String, String)>, p: &HashMap<String, String>) {
+    if let Some(pbk) = p.get("pbk").or_else(|| p.get("publicKey")) {
+        f.push(("__reality_pbk".into(), q(pbk)));
+    }
+    if let Some(sid) = p.get("sid").or_else(|| p.get("shortId")) {
+        f.push(("__reality_sid".into(), q(sid)));
+    }
+    if let Some(spx) = p.get("spx").or_else(|| p.get("spiderX")) {
+        f.push(("__reality_spx".into(), q(spx)));
+    }
+    let mlkem_raw = p
+        .get("support-x25519mlkem768")
+        .or_else(|| p.get("support_x25519mlkem768"))
+        .or_else(|| p.get("mlkem"))
+        .map(|v| v.trim().to_ascii_lowercase());
+    if matches!(mlkem_raw.as_deref(), Some("1" | "true" | "yes")) {
+        f.push(("__reality_mlkem".into(), "true".into()));
+    }
+    let fp = p
+        .get("fp")
+        .or_else(|| p.get("fingerprint"))
+        .cloned()
+        .unwrap_or_else(|| "chrome".into());
+    f.push(("client-fingerprint".into(), fp));
+}
+
 fn push_ech_fields(f: &mut Vec<(String, String)>, p: &HashMap<String, String>) {
     let Some(ech) = p
         .get("ech")
@@ -410,21 +427,7 @@ fn parse_trojan(rest: &str) -> Result<SubNode> {
         f.push(("skip-cert-verify".into(), "true".into()));
     }
     if is_reality {
-        if let Some(pbk) = p.get("pbk").or_else(|| p.get("publicKey")) {
-            f.push(("__reality_pbk".into(), q(pbk)));
-        }
-        if let Some(sid) = p.get("sid").or_else(|| p.get("shortId")) {
-            f.push(("__reality_sid".into(), q(sid)));
-        }
-        if let Some(spx) = p.get("spx").or_else(|| p.get("spiderX")) {
-            f.push(("__reality_spx".into(), q(spx)));
-        }
-        let fp = p
-            .get("fp")
-            .or_else(|| p.get("fingerprint"))
-            .cloned()
-            .unwrap_or_else(|| "chrome".into());
-        f.push(("client-fingerprint".into(), fp));
+        push_reality_fields(&mut f, &p);
     }
     push_ech_fields(&mut f, &p);
     f.push(("network".into(), network.clone()));
@@ -500,21 +503,7 @@ fn parse_anytls(rest: &str) -> Result<SubNode> {
         f.push(("udp".into(), "true".into()));
     }
     if is_reality {
-        if let Some(pbk) = p.get("pbk").or_else(|| p.get("publicKey")) {
-            f.push(("__reality_pbk".into(), q(pbk)));
-        }
-        if let Some(sid) = p.get("sid").or_else(|| p.get("shortId")) {
-            f.push(("__reality_sid".into(), q(sid)));
-        }
-        if let Some(spx) = p.get("spx").or_else(|| p.get("spiderX")) {
-            f.push(("__reality_spx".into(), q(spx)));
-        }
-        let fp = p
-            .get("fp")
-            .or_else(|| p.get("fingerprint"))
-            .cloned()
-            .unwrap_or_else(|| "chrome".into());
-        f.push(("client-fingerprint".into(), fp));
+        push_reality_fields(&mut f, &p);
     } else if let Some(fp) = p.get("fp").or_else(|| p.get("client-fingerprint")) {
         f.push(("client-fingerprint".into(), q(fp)));
     }
@@ -1500,6 +1489,26 @@ mod tests {
                 assert_eq!(ro.public_key, "1111222233334444555566667777888899990000111");
                 assert_eq!(ro.short_id.as_deref(), Some("0123456789abcdef"));
                 assert_eq!(ro.spider_x.as_deref(), Some("/"));
+                assert!(!ro.support_x25519mlkem768);
+            }
+            _ => panic!("Expected VLESS kind"),
+        }
+    }
+
+    #[test]
+    fn vless_reality_uri_with_support_x25519mlkem768() {
+        let uri = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.2.3.4:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=s0hXtCTBbjbGRrtgisq3riJfq43iWUvtVKKC4LfQdGg&sid=3985d9e86618697d&support-x25519mlkem768=1#mlkem-node";
+        let n = parse_uri(uri).unwrap();
+        let y = n.to_yaml();
+        assert!(y.contains("support-x25519mlkem768: true"), "{y}");
+        let doc = format!("proxies:\n{y}");
+        let mut map: std::collections::HashMap<String, Vec<vp_config::ProxyCfg>> =
+            serde_yaml::from_str(&doc).unwrap();
+        let cfg = map.remove("proxies").unwrap().pop().unwrap();
+        match cfg.kind {
+            vp_config::ProxyKind::Vless(v) => {
+                let ro = v.reality_opts.unwrap();
+                assert!(ro.support_x25519mlkem768);
             }
             _ => panic!("Expected VLESS kind"),
         }

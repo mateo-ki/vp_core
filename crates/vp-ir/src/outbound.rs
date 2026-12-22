@@ -297,6 +297,8 @@ pub struct RealitySpec {
     pub public_key: String,
     pub short_id: Option<String>,
     pub spider_x: Option<String>,
+    #[serde(default)]
+    pub support_x25519mlkem768: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

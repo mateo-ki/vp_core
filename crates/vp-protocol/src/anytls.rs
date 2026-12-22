@@ -294,11 +294,14 @@ impl AnytlsOutbound {
 
     fn internal_new(name: Option<&str>, cfg: &AnytlsCfg) -> Result<Self> {
         let reality = match &cfg.reality_opts {
-            Some(r) => Some(vp_transport::parse_reality_config(
-                &r.public_key,
-                r.short_id.as_deref(),
-                r.spider_x.clone(),
-            )?),
+            Some(r) => Some(
+                vp_transport::parse_reality_config(
+                    &r.public_key,
+                    r.short_id.as_deref(),
+                    r.spider_x.clone(),
+                )?
+                .with_x25519mlkem768(r.support_x25519mlkem768),
+            ),
             None => None,
         };
         Ok(AnytlsOutbound {
@@ -1024,6 +1027,7 @@ mod tests {
                 public_key: "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio".into(),
                 short_id: Some("1234".into()),
                 spider_x: Some("/".into()),
+                support_x25519mlkem768: false,
             }),
             udp: true,
         };

@@ -288,6 +288,16 @@ pub struct RealityConfig {
     pub short_id: [u8; 8],
     /// 爬虫探测路径（如 "/"）
     pub spider_x: Option<String>,
+    /// 是否在 ClientHello 中携带后量子混合密钥交换 X25519MLKEM768（0x11ec）
+    pub support_x25519mlkem768: bool,
+}
+
+impl RealityConfig {
+    /// 启用或关闭后量子混合密钥交换 `X25519MLKEM768`（`0x11ec`）。
+    pub fn with_x25519mlkem768(mut self, enabled: bool) -> Self {
+        self.support_x25519mlkem768 = enabled;
+        self
+    }
 }
 
 pub fn parse_reality_config(
@@ -344,6 +354,7 @@ pub fn parse_reality_config(
         public_key,
         short_id,
         spider_x,
+        support_x25519mlkem768: false,
     })
 }
 

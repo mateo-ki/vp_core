@@ -1,17 +1,17 @@
 //! uTLS：REALITY 专用的手写 TLS 1.3 客户端。
 //!
-//! 服务器侧指纹（JA3/JA4 等）只看 ClientHello：本模块只有一套内置 CH 模板，扩展顺序参照
-//! 早期 Chrome，但不含 GREASE / compress_certificate / ALPS / 后量子密钥交换等，与当前真实
-//! Chrome 的指纹并不一致；client-fingerprint 只做取值校验，不会切换模板。
+//! 服务器侧指纹（JA3/JA4 等）只看 ClientHello：本模块以 Chrome 风格构造模板，支持标准
+//! `x25519` 以及可选的后量子混合密钥交换 `X25519MLKEM768`（`0x11ec`）；不含 GREASE /
+//! compress_certificate / ALPS 等扩展；`client-fingerprint` 只做取值校验。
 //! 随后以标准 TLS 1.3 握手完成后续（RFC 8446）。
-//! 密码原语全部复用 ring（rustls 已链接，零新增依赖、零体积增量）：
-//! x25519（agreement）/ HKDF-SHA256 / SHA256 / HMAC / AES-GCM / CHACHA20-POLY1305。
+//! 密码原语复用 ring（x25519 / HKDF-SHA256 / SHA256 / HMAC / AES-GCM / CHACHA20-POLY1305）
+//! 与纯 Rust `ml-kem`（ML-KEM-768）。
 //!
 //! 证书校验复用 rustls 的 WebPkiServerVerifier（链 + SNI + 有效期），
 //! CertificateVerify 签名用 ring 直接验证（RSA-PSS / ECDSA / Ed25519）。
 //!
 //! 边界（明确报错）：仅 TLS 1.3（服务器选 1.2 / HRR / 请求客户端证书时不支持）；
-//! 密钥交换仅 x25519；不支持 compress_certificate / ECH / PSK 恢复。
+//! 密钥交换支持 `x25519` 与 `X25519MLKEM768`；不支持 compress_certificate / ECH / PSK 恢复。
 
 use std::io;
 use std::pin::Pin;
@@ -93,9 +93,20 @@ const CH_SIG_ALGS: [u8; 20] = [
     0x08, 0x07, 0x02, 0x01,
 ];
 
+const GROUP_X25519: u16 = 0x001d;
+const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+const MLKEM768_EK_LEN: usize = 1184;
+const MLKEM768_CT_LEN: usize = 1088;
+
+type MlKemKeyPair = (
+    ml_kem::kem::DecapsulationKey<ml_kem::MlKem768Params>,
+    x25519_dalek::StaticSecret,
+);
+
 struct ClientHello {
     record: Vec<u8>,
     priv_key: x25519_dalek::StaticSecret,
+    mlkem_kp: Option<MlKemKeyPair>,
     aead_key: Option<[u8; 32]>,
 }
 
@@ -105,7 +116,7 @@ fn ext(out: &mut Vec<u8>, ty: u16, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Chrome 风格 CH（扩展顺序对齐 Chrome：0,23,65281,10,11,35,16,5,13,18,51,45,43）
+/// Chrome 风格 CH（可选在 key_share 与 supported_groups 中携带 X25519MLKEM768 0x11ec）
 fn build_ch(
     sni: &str,
     alpn: &[String],
@@ -117,7 +128,27 @@ fn build_ch(
     let pk = x25519_dalek::PublicKey::from(&priv_key);
     let share: &[u8] = pk.as_bytes();
 
-    let mut body = Vec::with_capacity(517);
+    let (mlkem_kp, mlkem_share) = if reality.is_some_and(|r| r.support_x25519mlkem768) {
+        use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+        let mut d = [0u8; 32];
+        let mut z = [0u8; 32];
+        vp_common::rand_bytes(&mut d);
+        vp_common::rand_bytes(&mut z);
+        let (dk, ek) = MlKem768::generate_deterministic(&d.into(), &z.into());
+        let mut pq_x25519_bytes = [0u8; 32];
+        vp_common::rand_bytes(&mut pq_x25519_bytes);
+        let pq_priv = x25519_dalek::StaticSecret::from(pq_x25519_bytes);
+        let pq_pub = x25519_dalek::PublicKey::from(&pq_priv);
+        // draft-ietf-tls-ecdhe-mlkem: X25519MLKEM768 = ML-KEM-768 ek (1184B) || X25519 pub (32B)
+        let mut hybrid = Vec::with_capacity(MLKEM768_EK_LEN + 32);
+        hybrid.extend_from_slice(ek.as_bytes().as_slice());
+        hybrid.extend_from_slice(pq_pub.as_bytes());
+        (Some((dk, pq_priv)), Some(hybrid))
+    } else {
+        (None, None)
+    };
+
+    let mut body = Vec::with_capacity(if mlkem_share.is_some() { 1800 } else { 517 });
     body.push(0x01); // ClientHello
     body.extend_from_slice(&[0, 0, 0]); // 长度占位
     body.extend_from_slice(&[0x03, 0x03]); // legacy_version
@@ -134,7 +165,7 @@ fn build_ch(
     body.extend_from_slice(&CH_SUITES);
     body.extend_from_slice(&[0x01, 0x00]); // compression: null
 
-    let mut exts: Vec<u8> = Vec::with_capacity(256);
+    let mut exts: Vec<u8> = Vec::with_capacity(if mlkem_share.is_some() { 1536 } else { 256 });
     // server_name（IP 不带 SNI）
     let is_ip = sni.parse::<std::net::IpAddr>().is_ok();
     if !sni.is_empty() && !is_ip {
@@ -149,11 +180,19 @@ fn build_ch(
     ext(&mut exts, 23, &[]); // extended_master_secret
     ext(&mut exts, 65281, &[0x00]); // renegotiation_info（初次握手：空向量）
     // supported_groups: 前缀 = 群列表字节长度（NamedGroup list<2..2^16-1>）
-    ext(
-        &mut exts,
-        10,
-        &[0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18],
-    );
+    if mlkem_share.is_some() {
+        ext(
+            &mut exts,
+            10,
+            &[0x00, 0x08, 0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18],
+        );
+    } else {
+        ext(
+            &mut exts,
+            10,
+            &[0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18],
+        );
+    }
     ext(&mut exts, 11, &[0x01, 0x00]); // ec_point_formats
     ext(&mut exts, 35, &[]); // session_ticket
     if !alpn.is_empty() {
@@ -172,11 +211,21 @@ fn build_ch(
     sig_payload.extend_from_slice(&CH_SIG_ALGS);
     ext(&mut exts, 13, &sig_payload);
     ext(&mut exts, 18, &[]); // signed_certificate_timestamp
-    // key_share: x25519
+    // key_share: X25519MLKEM768（如启用，须排在经典 x25519 之前）+ x25519
     {
-        let mut payload = (32u16 + 4).to_be_bytes().to_vec(); // client_shares 长度
-        payload.extend_from_slice(&[0x00, 0x1d]);
-        payload.extend_from_slice(&32u16.to_be_bytes());
+        let classic_len = 4 + share.len();
+        let total_len = match &mlkem_share {
+            Some(h) => 4 + h.len() + classic_len,
+            None => classic_len,
+        };
+        let mut payload = (total_len as u16).to_be_bytes().to_vec();
+        if let Some(h) = &mlkem_share {
+            payload.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+            payload.extend_from_slice(&(h.len() as u16).to_be_bytes());
+            payload.extend_from_slice(h);
+        }
+        payload.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        payload.extend_from_slice(&(share.len() as u16).to_be_bytes());
         payload.extend_from_slice(share);
         ext(&mut exts, 51, &payload);
     }
@@ -235,6 +284,7 @@ fn build_ch(
     Ok(ClientHello {
         record,
         priv_key,
+        mlkem_kp,
         aead_key,
     })
 }
@@ -629,6 +679,7 @@ impl<'a> Cursor<'a> {
 #[derive(Debug)]
 struct ServerHello {
     suite: u16,
+    peer_group: u16,
     peer_share: Vec<u8>,
     selected_psk: bool,
 }
@@ -651,6 +702,7 @@ fn parse_server_hello(msg: &[u8]) -> Result<ServerHello> {
     c.take(comp_len)?;
     let ext_len = c.u16()? as usize;
     let exts = c.take(ext_len)?;
+    let mut peer_group = 0u16;
     let mut peer_share = None;
     let mut selected_psk = false;
     let mut negotiated_tls13 = false;
@@ -667,7 +719,8 @@ fn parse_server_hello(msg: &[u8]) -> Result<ServerHello> {
                 let group = k.u16()?;
                 let plen = k.u16()? as usize;
                 let point = k.take(plen)?;
-                if group == 0x001d {
+                if group == GROUP_X25519 || group == GROUP_X25519_MLKEM768 {
+                    peer_group = group;
                     peer_share = Some(point.to_vec());
                 }
             }
@@ -694,9 +747,10 @@ fn parse_server_hello(msg: &[u8]) -> Result<ServerHello> {
             "utls: 服务器为 TLS 1.2（未协商 TLS 1.3），本指纹客户端仅支持 TLS 1.3".into(),
         ));
     }
-    let peer_share = peer_share.ok_or(Error::Proto("utls: SH 缺 x25519 key_share"))?;
+    let peer_share = peer_share.ok_or(Error::Proto("utls: SH 缺兼容 key_share"))?;
     Ok(ServerHello {
         suite,
+        peer_group,
         peer_share,
         selected_psk,
     })
@@ -818,11 +872,9 @@ fn verify_cert_verify(
         }
     };
     let spki = extract_spki(leaf)?;
-    // ring 的 UnparsedPublicKey：RSA 用 SPKI DER；ECDSA/Ed25519 用裸公钥
-    // （即 SPKI 内 BIT STRING 的内容，跳过首字节的 unused-bits 计数）
-    let key = if matches!(scheme, 0x0804..=0x0806) {
-        spki
-    } else {
+    // ring::signature::UnparsedPublicKey 对 RSA / ECDSA / Ed25519 均要求 SPKI 内 BIT STRING
+    // 裸内容（跳过首字节 unused-bits 计数：RSA 为 RSAPublicKey DER，ECDSA/Ed25519 为裸公钥）
+    let key = {
         // SPKI = SEQ { 算法 SEQ, BIT STRING }：进入外层 SEQ 内容找 BIT STRING
         let (t, h, l) = spki_header(&spki, 0)?;
         if t != 0x30 {
@@ -973,7 +1025,7 @@ where
 
     // 2. 读 ServerHello（明文握手记录）
     #[allow(unused_assignments)] // 循环内赋值，编译器无法静态确认
-    let (mut suite, mut peer_share) = (0u16, Vec::new());
+    let (mut suite, mut peer_group, mut peer_share) = (0u16, 0u16, Vec::new());
     loop {
         let frame = read_record(&mut conn, None).await?;
         let body = match frame {
@@ -996,6 +1048,7 @@ where
                 return Err(Error::Proto("utls: 未提供 PSK 但服务器选择了 PSK"));
             }
             suite = sh.suite;
+            peer_group = sh.peer_group;
             peer_share = sh.peer_share;
             // transcript 需要完整握手消息（含 4 字节头）
             transcript.extend_from_slice(&[
@@ -1011,18 +1064,49 @@ where
     let suite = suite_def(suite)
         .ok_or_else(|| Error::ProtoMsg(format!("utls: 服务器选择了不支持的套件 {suite:#06x}")))?;
 
-    // 3. x25519 → 握手密钥
-    let peer_share_arr: [u8; 32] = peer_share
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Proto("utls: peer_share 必须为 32 字节"))?;
-    let peer_pub = x25519_dalek::PublicKey::from(peer_share_arr);
-    let shared = ch.priv_key.diffie_hellman(&peer_pub);
+    // 3. x25519 或 X25519MLKEM768 → 握手密钥
+    let shared_secret: Vec<u8> = match peer_group {
+        GROUP_X25519_MLKEM768 => {
+            let (dk, pq_priv) = ch.mlkem_kp.as_ref().ok_or(Error::Proto(
+                "utls: 未请求 X25519MLKEM768 但服务端返回了 0x11ec key_share",
+            ))?;
+            if peer_share.len() != MLKEM768_CT_LEN + 32 {
+                return Err(Error::ProtoMsg(format!(
+                    "utls: X25519MLKEM768 peer_share 长度异常（{} 字节，预期 {}）",
+                    peer_share.len(),
+                    MLKEM768_CT_LEN + 32
+                )));
+            }
+            use ml_kem::kem::Decapsulate;
+            let ct =
+                ml_kem::Ciphertext::<ml_kem::MlKem768>::try_from(&peer_share[..MLKEM768_CT_LEN])
+                    .map_err(|_| Error::Proto("utls: ML-KEM-768 密文解析失败"))?;
+            let pq_ss = dk
+                .decapsulate(&ct)
+                .map_err(|_| Error::Proto("utls: ML-KEM-768 解封装失败"))?;
+            let peer_x_arr: [u8; 32] = peer_share[MLKEM768_CT_LEN..]
+                .try_into()
+                .map_err(|_| Error::Proto("utls: X25519MLKEM768 x25519 份额截断"))?;
+            let x_ss = pq_priv.diffie_hellman(&x25519_dalek::PublicKey::from(peer_x_arr));
+            let mut combined = Vec::with_capacity(64);
+            combined.extend_from_slice(pq_ss.as_slice());
+            combined.extend_from_slice(x_ss.as_bytes());
+            combined
+        }
+        _ => {
+            let peer_share_arr: [u8; 32] = peer_share
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Proto("utls: peer_share 必须为 32 字节"))?;
+            let peer_pub = x25519_dalek::PublicKey::from(peer_share_arr);
+            ch.priv_key.diffie_hellman(&peer_pub).as_bytes().to_vec()
+        }
+    };
     let zeros = vec![0u8; suite.hash_len];
     let early = suite.extract(&zeros, &zeros);
     let empty_hash = suite.digest(&[]);
     let d1 = suite.derive_secret(&early, "derived", &empty_hash)?;
-    let hs = suite.extract(&d1, shared.as_bytes());
+    let hs = suite.extract(&d1, &shared_secret);
     let th_sh = suite.digest(&transcript);
     let c_hs_secret = suite.derive_secret(&hs, "c hs traffic", &th_sh)?;
     let s_hs_secret = suite.derive_secret(&hs, "s hs traffic", &th_sh)?;
@@ -1856,6 +1940,7 @@ mod tests {
             public_key: *srv_pub.as_bytes(),
             short_id,
             spider_x: Some("/".into()),
+            support_x25519mlkem768: false,
         };
 
         // 2. 客户端构造带 REALITY 认证的 ClientHello
@@ -2240,6 +2325,7 @@ mod tests {
                 public_key: *srv_pub.as_bytes(),
                 short_id,
                 spider_x: Some("/apple".into()),
+                support_x25519mlkem768: false,
             };
 
             // 注意：skip_cert_verify 为 false，断言系统 WebPKI 被 REALITY 机制成功绕过并完成强认证
@@ -2470,6 +2556,7 @@ mod tests {
                 public_key: *srv_pub.as_bytes(),
                 short_id,
                 spider_x: None,
+                support_x25519mlkem768: false,
             };
 
             let err = utls_connect(
@@ -2549,6 +2636,151 @@ mod tests {
         assert_eq!(
             rsa_res, None,
             "270 字节 RSA SPKI 绝不能报错，必须平滑返回 None 回退 WebPKI"
+        );
+    }
+
+    #[test]
+    fn reality_mlkem768_client_hello_and_decapsulate_roundtrip() {
+        use ml_kem::kem::Decapsulate;
+        use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+
+        let mut srv_pri_bytes = [0u8; 32];
+        vp_common::rand_bytes(&mut srv_pri_bytes);
+        let srv_pri = x25519_dalek::StaticSecret::from(srv_pri_bytes);
+        let srv_pub = x25519_dalek::PublicKey::from(&srv_pri);
+
+        let short_id = [0x39, 0x85, 0xd9, 0xe8, 0x66, 0x18, 0x69, 0x7d];
+        let reality_cfg = crate::RealityConfig {
+            public_key: *srv_pub.as_bytes(),
+            short_id,
+            spider_x: None,
+            support_x25519mlkem768: true,
+        };
+
+        let ch = build_ch("www.microsoft.com", &[], Some(&reality_cfg)).unwrap();
+        let (dk, pq_priv) = ch
+            .mlkem_kp
+            .as_ref()
+            .expect("support_x25519mlkem768 启用时必须生成 ML-KEM 密钥对");
+
+        // 解析 ClientHello 扩展：验证 supported_groups 与 key_share 顺序及长度
+        let body = &ch.record[5..];
+        let mut c = Cursor::new(body);
+        c.take(1 + 3 + 2).unwrap();
+        let rnd = c.take(32).unwrap().to_vec();
+        assert_eq!(c.u8().unwrap(), 32);
+        let sid = c.take(32).unwrap().to_vec();
+        let suites_len = c.u16().unwrap() as usize;
+        c.take(suites_len).unwrap();
+        c.take(2).unwrap();
+        let ext_len = c.u16().unwrap() as usize;
+        let exts = c.take(ext_len).unwrap();
+
+        let mut groups = Vec::new();
+        let mut key_shares: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut e = Cursor::new(exts);
+        while !e.done() {
+            let ty = e.u16().unwrap();
+            let l = e.u16().unwrap() as usize;
+            let val = e.take(l).unwrap();
+            if ty == 10 {
+                let mut g = Cursor::new(val);
+                let _ = g.u16().unwrap();
+                while !g.done() {
+                    groups.push(g.u16().unwrap());
+                }
+            } else if ty == 51 {
+                let mut ks = Cursor::new(val);
+                let _ = ks.u16().unwrap();
+                while !ks.done() {
+                    let grp = ks.u16().unwrap();
+                    let klen = ks.u16().unwrap() as usize;
+                    let key = ks.take(klen).unwrap().to_vec();
+                    key_shares.push((grp, key));
+                }
+            }
+        }
+
+        assert_eq!(groups.first().copied(), Some(GROUP_X25519_MLKEM768));
+        assert_eq!(key_shares.len(), 2);
+        assert_eq!(key_shares[0].0, GROUP_X25519_MLKEM768);
+        assert_eq!(key_shares[0].1.len(), MLKEM768_EK_LEN + 32);
+        assert_eq!(key_shares[1].0, GROUP_X25519);
+        assert_eq!(key_shares[1].1.len(), 32);
+
+        // 验证服务端仍能通过 0x001d 份额完成 REALITY SessionId 解密认证
+        let x_arr: [u8; 32] = key_shares[1].1.as_slice().try_into().unwrap();
+        let auth_secret = srv_pri.diffie_hellman(&x25519_dalek::PublicKey::from(x_arr));
+        let prk = hkdf_extract(&rnd[0..20], auth_secret.as_bytes()).unwrap();
+        let aead_key: [u8; 32] = hkdf_expand_raw(&prk, b"REALITY", 32)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut zeroed_ch = body.to_vec();
+        zeroed_ch[39..71].fill(0);
+        let mut sid_buf = sid;
+        let plain = aes_256_gcm_open(
+            &aead_key,
+            &rnd[20..32].try_into().unwrap(),
+            &zeroed_ch,
+            &mut sid_buf,
+        )
+        .unwrap();
+        assert_eq!(&plain[8..16], &short_id);
+
+        // 验证服务端封装 + 客户端解封装得到完全一致的 64 字节混合共享密钥
+        let ek_bytes = ml_kem::Encoded::<<MlKem768 as KemCore>::EncapsulationKey>::try_from(
+            &key_shares[0].1[..MLKEM768_EK_LEN],
+        )
+        .unwrap();
+        let ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_bytes);
+        let mut enc_rng = [0u8; 32];
+        vp_common::rand_bytes(&mut enc_rng);
+        use ml_kem::EncapsulateDeterministic;
+        let (ct, srv_pq_ss) = ek.encapsulate_deterministic(&enc_rng.into()).unwrap();
+
+        let mut srv_ephem = [0u8; 32];
+        vp_common::rand_bytes(&mut srv_ephem);
+        let srv_x_pri = x25519_dalek::StaticSecret::from(srv_ephem);
+        let srv_x_pub = x25519_dalek::PublicKey::from(&srv_x_pri);
+        let cli_pq_x_arr: [u8; 32] = key_shares[0].1[MLKEM768_EK_LEN..].try_into().unwrap();
+        let srv_x_ss = srv_x_pri.diffie_hellman(&x25519_dalek::PublicKey::from(cli_pq_x_arr));
+
+        let mut srv_share = Vec::with_capacity(MLKEM768_CT_LEN + 32);
+        srv_share.extend_from_slice(ct.as_slice());
+        srv_share.extend_from_slice(srv_x_pub.as_bytes());
+        assert_eq!(srv_share.len(), MLKEM768_CT_LEN + 32);
+
+        let ct_dec =
+            ml_kem::Ciphertext::<MlKem768>::try_from(&srv_share[..MLKEM768_CT_LEN]).unwrap();
+        let cli_pq_ss = dk.decapsulate(&ct_dec).unwrap();
+        let srv_x_arr: [u8; 32] = srv_share[MLKEM768_CT_LEN..].try_into().unwrap();
+        let cli_x_ss = pq_priv.diffie_hellman(&x25519_dalek::PublicKey::from(srv_x_arr));
+
+        assert_eq!(cli_pq_ss.as_slice(), srv_pq_ss.as_slice());
+        assert_eq!(cli_x_ss.as_bytes(), srv_x_ss.as_bytes());
+    }
+
+    #[test]
+    fn rsa_pss_cert_verify_uses_inner_rsa_pubkey() {
+        use base64::Engine;
+        // 仅含测试用自签名 RSA-2048 公钥证书与对应 RSA-PSS-SHA256 签名（无私钥）
+        const CERT_B64: &str = "MIIDBjCCAb6gAwIBAgIISJ+kKjDQKzkwPQYJKoZIhvcNAQEKMDCgDTALBglghkgBZQMEAgGhGjAYBgkqhkiG9w0BAQgwCwYJYIZIAWUDBAIBogMCASAwEzERMA8GA1UEAxMIdGVzdC1yc2EwHhcNMjYxMjIxMTM0NzM4WhcNMjcwMTIxMTM0NzM4WjATMREwDwYDVQQDEwh0ZXN0LXJzYTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANAInSaqZKuVxA9uW4S6iTlpGoteUNh85Aa0xIvByTtfBvH9plLh/etHQeebJZMWwb0iXvDRCa95Iiq3tGri2xdpSKSy2LK2foCkQDMwZ9jHBX9uhsk4wF6tJ0XnTevI3QqYBTTrM2TiwDyH9gIzJNo1+w7CcyHYqLtFSFl1Rx4pG977ZbjuNjRvTKgFLE84Z8VfF4kPIzlEyTRWvvPhZTaBadyrUrkqeay0IDfd/d5PLQyNC3sgyxAw0ZdHr5nxn/ogdN67KxgN1AUZrdtAuH7ooAnpOzQE9upvGMzGuR9ZZQHrspia9Tul69/cxfWHT0Cg3WAB0u0r+eVy/Z3Y+UkCAwEAATA9BgkqhkiG9w0BAQowMKANMAsGCWCGSAFlAwQCAaEaMBgGCSqGSIb3DQEBCDALBglghkgBZQMEAgGiAwIBIAOCAQEAgMIIk6mqQpyWeXIVI3xwkuh+3N2pNtplvUeMrB8k1/t8Yz4vO0qIclmOcZqMrapRmHXmWfuEwLDBt/vlnbOADZ55/vatNXr4bdx9HxFMRsdZkEvN2ZRM5m0Jx5TVPhLB/z2G3PXUKLU5OJy0vHsd7Fqh459PM2VGaZaqrjl6STzOd6QuQTh5eKOTTlSmlBYQ0X14RXerKvMMRWatHL3Hq1NclGnmq4bn+HE5kWrQyz9fkDXzVCAK5fZXFsgs3wl//JLWGkLGc/cpckR9tBh2AUIhUPIzhVpI3MDnrBdPYENDIJcc+zCI5q5fpcSWECHgIQ+Lyc0h5s+2yTDHQ+YFbw==";
+        const SIG_B64: &str = "OGCuJUzqNhF1UT2jh8eSVnL/Y7Cb3LNkMhfoqXQoKYkACUxsmbWV6J197vTsbEMRbhXZqUoktaRvg7nb7+ZrFvjQVb89krK8+wU7Oecej3xC+z48rc6jp00L1fLTYn7vHBXRu4UknrObVU0lnL+vEgbJfzhvPrTzXDlPdMulBw0mUk5ow93Fb21hwV0ho700guMsz+FW5c3lGcVT8RGGG4OAD71OB0dAqxQMeu0csOBA/VVk4l+4Rmj2KJ3oqLLApcdEL1jjQ0f+7lXPh039g4NGSv2MQRDlIE91PLNWV6VoF1G3wCtGErE3aTpInGlsjIYlCdGhoe7JPlJgBhUTpw==";
+
+        let cert_der = base64::engine::general_purpose::STANDARD
+            .decode(CERT_B64)
+            .unwrap();
+        let sig = base64::engine::general_purpose::STANDARD
+            .decode(SIG_B64)
+            .unwrap();
+        let cert = CertificateDer::from(cert_der);
+
+        verify_cert_verify(&cert, 0x0804, &sig, b"vproxy-rsa-pss-test")
+            .expect("RSA-PSS-SHA256 应使用 BIT STRING 内的 RSAPublicKey 通过验签");
+        assert!(
+            verify_cert_verify(&cert, 0x0804, &sig, b"tampered-message").is_err(),
+            "篡改消息后 RSA-PSS 验签必须拒绝"
         );
     }
 }

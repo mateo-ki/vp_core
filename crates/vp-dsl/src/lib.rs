@@ -497,6 +497,7 @@ node "hu-node" vless {
                 public_key: "pbk-0123456789abcdef".into(),
                 short_id: Some("0123456789abcdef".into()),
                 spider_x: Some("https://www.bing.com".into()),
+                support_x25519mlkem768: true,
             }),
             client_fingerprint: Some("chrome".into()),
             ..TransportSpec::default()

@@ -257,11 +257,14 @@ pub fn transport_of_full(
         _ => None,
     };
     let reality = match reality_opts {
-        Some(r) => Some(vp_transport::parse_reality_config(
-            &r.public_key,
-            r.short_id.as_deref(),
-            r.spider_x.clone(),
-        )?),
+        Some(r) => Some(
+            vp_transport::parse_reality_config(
+                &r.public_key,
+                r.short_id.as_deref(),
+                r.spider_x.clone(),
+            )?
+            .with_x25519mlkem768(r.support_x25519mlkem768),
+        ),
         None => None,
     };
     let ech = match ech_opts {

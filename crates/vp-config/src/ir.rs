@@ -570,6 +570,7 @@ fn lower_server_listener(l: ListenerCfg) -> ServerInboundSpec {
         public_key: r.dest,
         short_id: r.short_ids.first().cloned(),
         spider_x: None,
+        support_x25519mlkem768: false,
     });
 
     let knock = l.knock.map(|k| KnockSpec {
@@ -758,6 +759,7 @@ fn lower_proxy_cfg(p: ProxyCfg) -> OutboundSpec {
                     public_key: r.public_key,
                     short_id: r.short_id,
                     spider_x: r.spider_x,
+                    support_x25519mlkem768: r.support_x25519mlkem768,
                 }),
                 ech: v.ech_opts.map(|e| EchSpec {
                     enable: e.enable,
@@ -807,6 +809,7 @@ fn lower_proxy_cfg(p: ProxyCfg) -> OutboundSpec {
                     public_key: r.public_key,
                     short_id: r.short_id,
                     spider_x: r.spider_x,
+                    support_x25519mlkem768: r.support_x25519mlkem768,
                 }),
                 ech: t.ech_opts.map(|e| EchSpec {
                     enable: e.enable,
@@ -972,6 +975,7 @@ fn lower_proxy_cfg(p: ProxyCfg) -> OutboundSpec {
                     public_key: r.public_key,
                     short_id: r.short_id,
                     spider_x: r.spider_x,
+                    support_x25519mlkem768: r.support_x25519mlkem768,
                 }),
                 ..Default::default()
             },
@@ -1426,6 +1430,7 @@ impl From<OutboundSpec> for ProxyCfg {
                     public_key: r.public_key,
                     short_id: r.short_id,
                     spider_x: r.spider_x,
+                    support_x25519mlkem768: r.support_x25519mlkem768,
                 }),
                 ech_opts: t.ech.map(|e| EchOpts {
                     enable: e.enable,
@@ -1511,6 +1516,7 @@ impl From<OutboundSpec> for ProxyCfg {
                     public_key: r.public_key,
                     short_id: r.short_id,
                     spider_x: r.spider_x,
+                    support_x25519mlkem768: r.support_x25519mlkem768,
                 }),
                 ech_opts: t.ech.map(|e| EchOpts {
                     enable: e.enable,
@@ -1775,6 +1781,7 @@ impl From<OutboundSpec> for ProxyCfg {
                     public_key: r.public_key,
                     short_id: r.short_id,
                     spider_x: r.spider_x,
+                    support_x25519mlkem768: r.support_x25519mlkem768,
                 }),
                 udp,
             }),

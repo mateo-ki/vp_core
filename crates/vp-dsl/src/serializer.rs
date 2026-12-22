@@ -919,6 +919,9 @@ fn serialize_transport(t: &TransportSpec, out: &mut String) {
         if let Some(sx) = &r.spider_x {
             out.push_str(&format!("        spider_x: \"{}\"\n", escape_str(sx)));
         }
+        if r.support_x25519mlkem768 {
+            out.push_str("        support_x25519mlkem768: true\n");
+        }
         out.push_str("    }\n");
         // reality 分支同样需要 alpn / insecure / client_fingerprint（此前仅 else 分支输出）
         if t.insecure {

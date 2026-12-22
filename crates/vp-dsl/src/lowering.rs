@@ -486,10 +486,16 @@ fn lower_node(
                 .or_else(|| r_map.get("spider-x"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
+            let mlkem = r_map
+                .get("support_x25519mlkem768")
+                .or_else(|| r_map.get("support-x25519mlkem768"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             transport.reality = Some(RealitySpec {
                 public_key: pbk,
                 short_id: sid,
                 spider_x: spx,
+                support_x25519mlkem768: mlkem,
             });
             transport.tls = true;
         }

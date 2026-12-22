@@ -769,6 +769,7 @@ mod tests {
                 public_key: *srv_pub.as_bytes(),
                 short_id,
                 spider_x: None,
+                support_x25519mlkem768: false,
             }),
         };
 

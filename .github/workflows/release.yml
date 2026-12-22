@@ -126,17 +126,9 @@ jobs:
           cd dist
           if [ "${{ matrix.archive_format }}" = "zip" ]; then
             7z a "${PKG_NAME}.zip" "${PKG_NAME}"
-            cp "${PKG_NAME}.zip" "vpcore-${{ matrix.target }}.zip"
             echo "archive=${PKG_NAME}.zip" >> $GITHUB_OUTPUT
           else
             tar -czvf "${PKG_NAME}.tar.gz" "${PKG_NAME}"
-            cp "${PKG_NAME}.tar.gz" "vpcore-${{ matrix.target }}.tar.gz"
-            if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-              cp "${PKG_NAME}.tar.gz" "vpcore-x86_64-unknown-linux-gnu.tar.gz"
-            fi
-            if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-              cp "${PKG_NAME}.tar.gz" "vpcore-aarch64-unknown-linux-gnu.tar.gz"
-            fi
             echo "archive=${PKG_NAME}.tar.gz" >> $GITHUB_OUTPUT
           fi
 
@@ -146,8 +138,6 @@ jobs:
           name: desktop-${{ matrix.target }}
           path: |
             dist/${{ steps.package.outputs.archive }}
-            dist/vpcore-${{ matrix.target }}.*
-            dist/vpcore-*-unknown-linux-gnu.tar.gz
 
   build-android:
     name: Build Mobile (Android)
@@ -183,9 +173,6 @@ jobs:
           TAG_NAME="${GITHUB_REF_NAME:-snapshot}"
           cd dist
           zip -r "vpcore-android-${TAG_NAME}.zip" android
-          cp "vpcore-android-${TAG_NAME}.zip" vpcore-android.zip
-          # 兼容保留历史包名 (过渡2个版本)
-          tar -czvf vpcore-android-ffi.tar.gz android/
 
       - name: Upload Android Artifacts
         uses: actions/upload-artifact@v4
@@ -193,8 +180,6 @@ jobs:
           name: mobile-android
           path: |
             dist/vpcore-android-*.zip
-            dist/vpcore-android.zip
-            dist/vpcore-android-ffi.tar.gz
 
   build-ios:
     name: Build Mobile (iOS)
@@ -261,11 +246,6 @@ jobs:
           cd ios-pkg
           zip -r "../vpcore-ios-${TAG_NAME}.zip" *
           cd ..
-          cp "vpcore-ios-${TAG_NAME}.zip" vpcore-ios.zip
-          # 兼容保留历史包名 (过渡2个版本)
-          cd ios
-          zip -r ../vpcore-ios-xcframework.zip VPCore.xcframework
-          cd ..
 
       - name: Upload iOS Artifacts
         uses: actions/upload-artifact@v4
@@ -273,8 +253,6 @@ jobs:
           name: mobile-ios
           path: |
             dist/vpcore-ios-*.zip
-            dist/vpcore-ios.zip
-            dist/vpcore-ios-xcframework.zip
 
   build-harmonyos:
     name: Build Mobile (HarmonyOS NEXT)
@@ -293,7 +271,7 @@ jobs:
 
       - name: Package HarmonyOS NEXT SDK
         run: |
-          tar -xzvf download-android/vpcore-android-ffi.tar.gz
+          unzip -oq download-android/vpcore-android-*.zip
 
           mkdir -p dist/harmonyos/libs/arm64-v8a dist/harmonyos/libs/x86_64
           mkdir -p dist/harmonyos/include dist/harmonyos/arkts dist/harmonyos/cpp
@@ -309,9 +287,7 @@ jobs:
           TAG_NAME="${GITHUB_REF_NAME:-snapshot}"
           cd dist
           zip -r "vpcore-harmonyos-${TAG_NAME}.zip" harmonyos
-          cp "vpcore-harmonyos-${TAG_NAME}.zip" vpcore-harmonyos.zip
           tar -czvf "vpcore-harmonyos-${TAG_NAME}.tar.gz" harmonyos/
-          cp "vpcore-harmonyos-${TAG_NAME}.tar.gz" vpcore-harmonyos.tar.gz
 
       - name: Upload HarmonyOS Artifacts
         uses: actions/upload-artifact@v4
@@ -319,9 +295,7 @@ jobs:
           name: mobile-harmonyos
           path: |
             dist/vpcore-harmonyos-*.zip
-            dist/vpcore-harmonyos.zip
             dist/vpcore-harmonyos-*.tar.gz
-            dist/vpcore-harmonyos.tar.gz
 
   publish-release:
     name: Publish GitHub Release

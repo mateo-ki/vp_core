@@ -1,3 +1,16 @@
+# 🚀 VP_Core v1.7.18 发布说明 / Release Notes：纯 IPv6 WireGuard 隧道、节点 `ip-version` 策略与握手重传修复
+
+> **"支持仅有 IPv6 隧道地址（无 IPv4）的 WireGuard 出站节点与每节点 `ip-version`（`dual` / `ipv4` / `ipv6` / `ipv4-prefer` / `ipv6-prefer`）解析策略，改由 `boringtun::Tunn::update_timers()` 驱动标准握手重传与保活，并经 Route64 实测打通全链路。"**
+
+### 🌐 WireGuard 纯 IPv6 与协议栈重构（`vp-protocol`, `vp-config`, `vp-dsl`, `vp-ir`）
+- **支持仅配置 `ipv6` 的 WireGuard 节点（#11）**：`WgCfg.ip` 与 `OutboundKind::Wireguard.ip` 改为可选，DSL 在省略 `ip` 且提供 `ipv6` 时不再强行注入 `"10.0.0.2"`；支持裸 IP 与 CIDR 后缀（如 `/32`、`/64`、`/128`）解析并在配置校验阶段提前拦截双缺失或非法地址；外层 UDP socket 按目标协议族自动绑定 `[::]:0` 或 `0.0.0.0:0`。
+- **复用 `ip_stack` 并修复握手重传与单栈边界**：WireGuard 改用共享 `ip_stack` 用户态协议栈（启用标准 L3/L4 校验和、预设 IPv4/IPv6 默认路由与 IPv6 最小 MTU `1280` 下限钳制）；`WgCore` 改用 `tokio::select!` 绑定任务生命周期并接入退避重连与 `boringtun::Tunn::update_timers()` 状态机（修复首包握手丢失后阻塞 120s 不重传的缺陷），单栈隧道收到异族 UDP 数据报直接显式报错，且 OS DNS 回落过滤 Fake-IP 与权威 NXDOMAIN。
+
+### 🎯 节点 `ip-version` 策略支持（`vp-common`, `vp-transport`, `vp-protocol`, `vp-config`, `vp-dsl`）
+- **全链路支持 `ip-version` / `ip_version`**：在 `ProxyCfg` 与 `OutboundSpec` 接入 `IpVersion`（大小写不敏感反序列化，支持 `dual` / `ipv4` / `ipv6` / `ipv4-prefer` / `ipv6-prefer`）；`vp-transport::resolve_node_addrs_with_opts` 按策略定向/并发查询 A/AAAA 并确保多地址竞速保留 `SocketOpts`；同步保护 `OpenVpnOutbound` 内部 IPv4 栈及传导 `MasqueOutbound` 节点选项。
+
+---
+
 # 🚀 VP_Core v1.7.17 发布说明 / Release Notes：DNS `respect-rules` / `#PROXY` 防泄露支持与 Debug 构建瘦身
 
 > **"支持 DNS `respect-rules`、`proxy-server-nameserver` 与 `#PROXY` 等出站路由片段，彻底解决规则模式下海外 DNS 回落国内 DoH 导致的泄露与超时；并显著削减 Debug 模式构建与测试产物体积。"**

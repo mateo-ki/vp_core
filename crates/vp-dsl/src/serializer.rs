@@ -488,7 +488,9 @@ fn serialize_outbound(ob: &OutboundSpec, out: &mut String) {
         } => {
             out.push_str(&format!("    server: \"{}\"\n", escape_str(server)));
             out.push_str(&format!("    port: {port}\n"));
-            out.push_str(&format!("    ip: \"{}\"\n", escape_str(ip)));
+            if let Some(v4) = ip {
+                out.push_str(&format!("    ip: \"{}\"\n", escape_str(v4)));
+            }
             if let Some(v6) = ipv6 {
                 out.push_str(&format!("    ipv6: \"{}\"\n", escape_str(v6)));
             }
@@ -874,6 +876,9 @@ fn serialize_outbound(ob: &OutboundSpec, out: &mut String) {
     }
     if let Some(bi) = &ob.bind_interface {
         out.push_str(&format!("    interface: \"{}\"\n", escape_str(bi)));
+    }
+    if let Some(iv) = ob.ip_version {
+        out.push_str(&format!("    ip_version: \"{}\"\n", iv.as_str()));
     }
     if let Some(uot) = ob.udp_over_tcp {
         // bool=V1 / 2=V2，与 lowering 双向对齐

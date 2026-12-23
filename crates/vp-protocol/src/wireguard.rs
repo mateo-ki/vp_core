@@ -1,175 +1,45 @@
-//! WireGuard 出站：boringtun 噪声协议 + smoltcp 用户态 TCP/UDP 栈。
+//! WireGuard 出站：boringtun 噪声协议 + ip_stack (smoltcp) 用户态 TCP/UDP 栈。
 //!
 //! 架构：一个 WgCore 对应一条 WireGuard 隧道（UDP socket + Tunn 噪声状态机），
 //! 后台任务负责握手维护、encapsulate/decapsulate 与 smoltcp Interface 轮询；
-//! 每条应用层连接映射为隧道内一个 TCP 会话（栈内 connect，数据经 mpsc 交换）。
-//! UDP 会话同理（栈内 UDP socket + 回包地址 NAT）。
+//! 每条应用层连接映射为隧道内一个 TCP 或 UDP 会话，支持纯 IPv4、纯 IPv6 及双栈隧道，
+//! 并支持通过 `ip-version` 控制外层节点域名及隧道内目标域名的 IP 协议族。
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine;
-use bytes::{Buf, Bytes};
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, warn};
 
-use vp_common::{DstAddr, Error, Result};
+use vp_common::{DstAddr, Error, Host, IpVersion, Result};
 use vp_config::WgCfg;
-use vp_core::stream::UdpPacket;
 use vp_core::{Outbound, PacketConn, ProxyStream, Session};
-
-use crate::direct::DirectOutbound;
 use vp_dns::Resolver;
 
-const MTU: u32 = 1420;
-/// 栈内 TCP 收发缓冲
-const SOCK_BUF: usize = 256 * 1024;
-/// 栈任务轮询周期
-const TICK: std::time::Duration = std::time::Duration::from_millis(1);
-/// 握手完成判定：自握手起 5 分钟内有效，超期重协商
-const SESSION_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
-/// 应用→栈 与 栈→应用 通道容量
-const CHAN_CAP: usize = 256;
+use crate::ip_stack::{
+    Cmd, IpStackPacketConn, IpStackTcpStream, MTU, SessionInner, SharedQueues,
+    stack_task_with_addrs,
+};
 
 static WG_INDEX_SEQ: AtomicU32 = AtomicU32::new(1);
-static LOCAL_PORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
-// smoltcp 队列设备
-// ---------------------------------------------------------------------------
-
-struct SharedQueues {
-    /// 解封后待栈处理的 IP 包
-    rx: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
-    /// 栈发出待 encapsulate 的 IP 包
-    tx: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
-}
-
-struct QueueDevice {
-    q: Arc<SharedQueues>,
-}
-
-struct WgRxToken(Vec<u8>);
-impl RxToken for WgRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        f(&mut self.0)
-    }
-}
-
-struct WgTxToken<'a>(&'a Arc<SharedQueues>);
-impl TxToken for WgTxToken<'_> {
-    // smoltcp 约定：len 即最终包长，闭包负责填满
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len];
-        let r = f(&mut buf);
-        self.0.tx.lock().unwrap().push_back(buf);
-        r
-    }
-}
-
-impl Device for QueueDevice {
-    type RxToken<'a> = WgRxToken;
-    type TxToken<'a> = WgTxToken<'a>;
-
-    fn receive(&mut self, _t: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.q.rx.lock().unwrap().pop_front()?;
-        Some((WgRxToken(pkt), WgTxToken(&self.q)))
-    }
-
-    fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(WgTxToken(&self.q))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU as usize;
-        caps.checksum = smoltcp::phy::ChecksumCapabilities::ignored();
-        caps
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 会话
-// ---------------------------------------------------------------------------
-
-type SessionInner = Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)>;
-type SessionReply = tokio::sync::oneshot::Sender<SessionInner>;
-
-enum Cmd {
-    Connect {
-        dst: SocketAddr,
-        reply: SessionReply,
-    },
-    ConnectUdp {
-        reply: tokio::sync::oneshot::Sender<Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)>>,
-    },
-}
-
-/// 栈→应用消息（TCP 数据流 / UDP 数据报）
-pub enum UpMsg {
-    Tcp(Bytes),
-    Udp { src: SocketAddr, data: Bytes },
-}
-
-/// 应用→栈消息
-pub enum DownMsg {
-    Tcp(Vec<u8>),
-    Udp { dst: SocketAddr, data: Vec<u8> },
-}
-
-enum SessKind {
-    Tcp {
-        handle: SocketHandle,
-        pending: Option<Vec<u8>>,
-    },
-    Udp {
-        handle: SocketHandle,
-    },
-}
-
-struct Sess {
-    kind: SessKind,
-    /// 栈→应用数据
-    up_tx: mpsc::Sender<UpMsg>,
-    /// 应用→栈数据
-    down_rx: mpsc::Receiver<DownMsg>,
-    /// 栈侧已读满/关闭标志
-    closed: bool,
-}
-
-// ---------------------------------------------------------------------------
-// 栈任务主体
+// 隧道核心
 // ---------------------------------------------------------------------------
 
 /// WireGuard 隧道核心（一条隧道一个实例，可被多个出站引用）。
 pub struct WgCore {
     cmd_tx: mpsc::Sender<Cmd>,
-    local_v4: Ipv4Addr,
-    #[allow(dead_code)]
+    local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
     server: String,
     port: u16,
 }
 
 impl WgCore {
-    /// 建立隧道（同步签名：UDP 绑定/连接与握手均在后台任务内完成，
+    /// 建立隧道（同步签名：外层域名解析、UDP 绑定/连接与握手均在后台任务内完成，
     /// 以便在非 async 的 build_outbound 中调用）。
     #[allow(clippy::too_many_arguments)]
     pub fn connect_udp(
@@ -179,11 +49,19 @@ impl WgCore {
         peer_public_key_b64: &str,
         preshared_key_b64: Option<&str>,
         persistent_keepalive: Option<u16>,
-        local_v4: Ipv4Addr,
+        local_v4: Option<Ipv4Addr>,
         local_v6: Option<Ipv6Addr>,
+        mtu: Option<u16>,
+        socket_opts: Option<vp_transport::SocketOpts>,
     ) -> Result<Arc<WgCore>> {
         use boringtun::noise::Tunn;
         use boringtun::x25519::{PublicKey, StaticSecret};
+
+        if local_v4.is_none() && local_v6.is_none() {
+            return Err(Error::Config(
+                "wireguard 必须至少配置一个合法的 ip 或 ipv6 隧道地址".into(),
+            ));
+        }
 
         let decode32 = |s: &str, what: &str| -> Result<[u8; 32]> {
             let v = base64::engine::general_purpose::STANDARD
@@ -213,32 +91,84 @@ impl WgCore {
         });
 
         let server_owned = server.to_string();
-        let q = Arc::new(SharedQueues {
-            rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            tx: std::sync::Mutex::new(std::collections::VecDeque::new()),
-        });
+        let min_mtu = if local_v6.is_some() { 1280 } else { 576 };
+        let stack_mtu = mtu
+            .map(|m| m as usize)
+            .unwrap_or(MTU as usize)
+            .clamp(min_mtu, 1500);
+        let q = Arc::new(SharedQueues::new());
         let tunn = Arc::new(std::sync::Mutex::new(tunn));
+        let q_stack = q.clone();
         tokio::spawn(async move {
-            match async {
-                let udp = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap())?;
-                udp.connect((server_owned.as_str(), port)).await?;
-                Ok::<tokio::net::UdpSocket, std::io::Error>(udp)
-            }
-            .await
-            {
-                Ok(udp) => {
-                    let udp = Arc::new(udp);
-                    tokio::spawn(wire_task(udp, tunn.clone(), q.clone()));
-                    stack_task(cmd_rx, q, local_v4, local_v6).await;
-                }
-                Err(e) => warn!("wireguard 隧道初始化失败: {e}"),
+            tokio::select! {
+                _ = wire_supervision_loop(server_owned, port, socket_opts, tunn, q) => {}
+                _ = stack_task_with_addrs(cmd_rx, q_stack, local_v4, local_v6, stack_mtu) => {}
             }
         });
         Ok(core)
     }
+}
 
-    fn next_local_port() -> u16 {
-        (20000 + LOCAL_PORT_SEQ.fetch_add(1, Ordering::Relaxed) % 40000) as u16
+async fn wire_supervision_loop(
+    server_owned: String,
+    port: u16,
+    socket_opts: Option<vp_transport::SocketOpts>,
+    tunn: Arc<std::sync::Mutex<boringtun::noise::Tunn>>,
+    q: Arc<SharedQueues>,
+) {
+    let mut backoff = std::time::Duration::from_millis(200);
+    loop {
+        let dial_fut = async {
+            let addrs = vp_transport::resolve_node_addrs_with_opts(
+                &server_owned,
+                port,
+                socket_opts.as_ref(),
+            )
+            .await?;
+            let mut last_err: Option<std::io::Error> = None;
+            for target in addrs {
+                let bind_addr: SocketAddr = if target.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
+                match vp_transport::create_udp_socket(bind_addr) {
+                    Ok(sock) => match sock.connect(target).await {
+                        Ok(()) => {
+                            debug!("wireguard 底层 UDP 已连接至 {target} (bind={bind_addr})");
+                            return Ok::<tokio::net::UdpSocket, Error>(sock);
+                        }
+                        Err(e) => last_err = Some(e),
+                    },
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.map(Error::Io).unwrap_or_else(|| {
+                Error::Addr(format!("wireguard 无可连接地址: {server_owned}:{port}"))
+            }))
+        };
+
+        let udp_res = match socket_opts.clone() {
+            Some(opts) => {
+                vp_transport::CURRENT_SOCKET_OPTS
+                    .scope(Some(opts), dial_fut)
+                    .await
+            }
+            None => dial_fut.await,
+        };
+
+        match udp_res {
+            Ok(udp) => {
+                backoff = std::time::Duration::from_millis(200);
+                let udp = Arc::new(udp);
+                wire_task(udp, tunn.clone(), q.clone()).await;
+            }
+            Err(e) => {
+                warn!("wireguard 隧道初始化失败 ({server_owned}:{port}): {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(10));
+            }
+        }
     }
 }
 
@@ -251,14 +181,32 @@ async fn wire_task(
     use boringtun::noise::TunnResult;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut handshake_at: Option<std::time::Instant> = None;
+    let mut timer_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    timer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut udp_buf = vec![0u8; 65535];
     let mut enc_buf = vec![0u8; 65535];
+
+    // 启动即发起首轮握手，后续重传/重协商/保活交由 boringtun::Tunn::update_timers 状态机驱动
+    let init_pkt = {
+        let mut buf = [0u8; 148];
+        let mut tunn = tunn.lock().unwrap();
+        match tunn.format_handshake_initiation(&mut buf, false) {
+            TunnResult::WriteToNetwork(pkt) => Some(pkt.to_vec()),
+            _ => None,
+        }
+    };
+    if let Some(pkt) = init_pkt {
+        debug!("wireguard 发送握手初始化包 {}B", pkt.len());
+        let _ = udp.send(&pkt).await;
+    }
+
     loop {
         tokio::select! {
             r = udp.recv(&mut udp_buf) => {
                 match r {
                     Ok(n) => {
+                        let pkt_type = udp_buf.first().copied().unwrap_or(0);
+                        debug!("wireguard udp recv {n}B msg_type={pkt_type}");
                         let src = udp.peer_addr().ok().map(|a| a.ip());
                         // 锁内完成解包，产出待发送/待入栈的包；发送在锁外 await
                         let (mut to_net, mut to_stack) = (Vec::new(), Vec::new());
@@ -268,17 +216,24 @@ async fn wire_task(
                             loop {
                                 match res {
                                     TunnResult::WriteToNetwork(packet) => {
+                                        debug!(
+                                            "wireguard decapsulate -> WriteToNetwork {}B type={}",
+                                            packet.len(),
+                                            packet.first().copied().unwrap_or(0)
+                                        );
                                         to_net.push(packet.to_vec());
                                     }
                                     TunnResult::WriteToTunnelV4(packet, _) => {
+                                        debug!("wireguard decapsulate -> WriteToTunnelV4 {}B", packet.len());
                                         to_stack.push(packet.to_vec());
                                     }
                                     TunnResult::WriteToTunnelV6(packet, _) => {
+                                        debug!("wireguard decapsulate -> WriteToTunnelV6 {}B", packet.len());
                                         to_stack.push(packet.to_vec());
                                     }
                                     TunnResult::Done => break,
                                     TunnResult::Err(e) => {
-                                        warn!("wireguard decapsulate: {e:?}");
+                                        warn!("wireguard decapsulate (len={n}, msg_type={pkt_type}): {e:?}");
                                         break;
                                     }
                                 }
@@ -302,506 +257,65 @@ async fn wire_task(
                     }
                 }
             }
-            _ = tick.tick() => {
-                let now = std::time::Instant::now();
-                // 握手维护
-                let needs_hs = handshake_at.is_none_or(|t| now.duration_since(t) > SESSION_MAX_AGE);
-                if needs_hs {
-                    let mut buf = [0u8; 148];
-                    let to_send = {
-                        let mut tunn = tunn.lock().unwrap();
-                        match tunn.format_handshake_initiation(&mut buf, false) {
-                            TunnResult::WriteToNetwork(pkt) => Some(pkt.to_vec()),
-                            TunnResult::Done => {
-                                if let Some(hs) = tunn.stats().0 {
-                                    handshake_at = Some(now - hs);
-                                }
-                                None
-                            }
-                            _ => None,
-                        }
-                    };
-                    if let Some(pkt) = to_send {
-                        if udp.send(&pkt).await.is_ok() && handshake_at.is_none() {
-                            handshake_at = Some(now);
-                        }
-                    }
-                }
-                // tx 队列 → encapsulate → UDP（每包一次；encapsulate 不像
-                // decapsulate 那样需要空包续调——空 src 会被当作 keepalive 无限产出）
-                let to_send = {
+            _ = q.notify_tx.notified() => {
+                flush_encapsulate_tx(&udp, &tunn, &q).await;
+            }
+            _ = timer_tick.tick() => {
+                let timer_pkt = {
+                    let mut buf = [0u8; 256];
                     let mut tunn = tunn.lock().unwrap();
-                    let mut enc = vec![0u8; 65535];
-                    let mut to_send = Vec::new();
-                    let mut txq = q.tx.lock().unwrap();
-                    while let Some(pkt) = txq.pop_front() {
-                        match tunn.encapsulate(&pkt, &mut enc) {
-                            TunnResult::WriteToNetwork(p) => to_send.push(p.to_vec()),
-                            TunnResult::Done => {}
-                            TunnResult::Err(e) => {
-                                warn!("wireguard encapsulate: {e:?}");
-                            }
-                            _ => {}
+                    match tunn.update_timers(&mut buf) {
+                        TunnResult::WriteToNetwork(pkt) => Some(pkt.to_vec()),
+                        TunnResult::Err(e) => {
+                            debug!("wireguard update_timers: {e:?}");
+                            None
                         }
+                        _ => None,
                     }
-                    to_send
                 };
-                for p in to_send {
-                    let _ = udp.send(&p).await;
-                }
-            }
-        }
-    }
-}
-
-/// 栈轮询任务（1ms tick）：poll + 会话泵 + 连接命令。
-async fn stack_task(
-    mut cmd_rx: mpsc::Receiver<Cmd>,
-    q: Arc<SharedQueues>,
-    local_v4: Ipv4Addr,
-    local_v6: Option<Ipv6Addr>,
-) {
-    let iface_v4 = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(local_v4.into(), 32));
-    let mut config = IfaceConfig::new(smoltcp::wire::HardwareAddress::Ip);
-    config.random_seed = vp_common::now_millis();
-    let mut device = QueueDevice { q: q.clone() };
-    let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
-    iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(iface_v4);
-        if let Some(v6) = local_v6 {
-            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6.into(), 128)));
-        }
-    });
-    let mut sockets = SocketSet::new(vec![]);
-    let mut sessions: HashMap<u64, Sess> = HashMap::new();
-    let mut next_sess_id: u64 = 1;
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break };
-                match cmd {
-                    Cmd::Connect { dst, reply } => {
-                        let r = connect_session(
-                            &mut iface, &mut sockets, &mut sessions,
-                            &mut next_sess_id, local_v4, local_v6, dst,
-                        );
-                        let _ = reply.send(r);
-                    }
-                    Cmd::ConnectUdp { reply } => {
-                        let r = connect_udp_session(&mut sockets, &mut sessions, &mut next_sess_id);
-                        let _ = reply.send(r);
-                    }
+                if let Some(pkt) = timer_pkt {
+                    debug!(
+                        "wireguard 定时器发包 {}B type={}",
+                        pkt.len(),
+                        pkt.first().copied().unwrap_or(0)
+                    );
+                    let _ = udp.send(&pkt).await;
                 }
             }
             _ = tick.tick() => {
-                let ts = SmolInstant::from_millis(vp_common::now_millis() as i64);
-                let _ = iface.poll(ts, &mut device, &mut sockets);
-                pump_sessions(&mut iface, &mut sockets, &mut sessions);
+                flush_encapsulate_tx(&udp, &tunn, &q).await;
             }
         }
     }
 }
 
-type SessionPair = (mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>);
-
-fn connect_session(
-    iface: &mut Interface,
-    sockets: &mut SocketSet<'_>,
-    sessions: &mut HashMap<u64, Sess>,
-    next_sess_id: &mut u64,
-    local_v4: Ipv4Addr,
-    local_v6: Option<Ipv6Addr>,
-    dst: SocketAddr,
-) -> Result<SessionPair> {
-    // 默认路由指向目标（点对点隧道，gateway 仅形式用途）
-    match dst.ip() {
-        IpAddr::V4(v4) => {
-            iface
-                .routes_mut()
-                .add_default_ipv4_route(Ipv4Address(v4.octets()))
-                .ok();
-        }
-        IpAddr::V6(v6) => {
-            iface
-                .routes_mut()
-                .add_default_ipv6_route(Ipv6Address(v6.octets()))
-                .ok();
-        }
-    }
-
-    let local_ip: IpAddress = match dst.ip() {
-        IpAddr::V4(_) => local_v4.into(),
-        IpAddr::V6(_) => {
-            let Some(v6) = local_v6 else {
-                return Err(Error::Config("wireguard 未配置 ipv6 隧道地址".into()));
-            };
-            v6.into()
-        }
-    };
-    let local = IpEndpoint::new(local_ip, WgCore::next_local_port());
-    let remote = IpEndpoint::from(dst);
-
-    let rx_buf = tcp::SocketBuffer::new(vec![0u8; SOCK_BUF]);
-    let tx_buf = tcp::SocketBuffer::new(vec![0u8; SOCK_BUF]);
-    let mut sock = tcp::Socket::new(rx_buf, tx_buf);
-    sock.set_nagle_enabled(false);
-    if let Err(e) = sock.connect(iface.context(), remote, local) {
-        return Err(Error::ProtoMsg(format!("wireguard 栈 connect: {:?}", e)));
-    }
-    let handle = sockets.add(sock);
-
-    let (up_tx, up_rx) = mpsc::channel::<UpMsg>(CHAN_CAP);
-    let (down_tx, down_rx) = mpsc::channel::<DownMsg>(CHAN_CAP);
-    let id = *next_sess_id;
-    *next_sess_id += 1;
-    sessions.insert(
-        id,
-        Sess {
-            kind: SessKind::Tcp {
-                handle,
-                pending: None,
-            },
-            up_tx,
-            down_rx,
-            closed: false,
-        },
-    );
-
-    Ok((up_rx, down_tx))
-}
-
-/// 新建栈内 UDP 会话（connect_packet 的 dst 在 send 时动态携带）。
-fn connect_udp_session(
-    sockets: &mut SocketSet<'_>,
-    sessions: &mut HashMap<u64, Sess>,
-    next_sess_id: &mut u64,
-) -> Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)> {
-    let rx_buf = smoltcp::socket::udp::PacketBuffer::new(
-        vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64],
-        vec![0u8; SOCK_BUF],
-    );
-    let tx_buf = smoltcp::socket::udp::PacketBuffer::new(
-        vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64],
-        vec![0u8; SOCK_BUF],
-    );
-    let mut sock = smoltcp::socket::udp::Socket::new(rx_buf, tx_buf);
-    let local_port = WgCore::next_local_port();
-    if let Err(e) = sock.bind(local_port) {
-        return Err(Error::ProtoMsg(format!("wireguard 栈 udp bind: {:?}", e)));
-    }
-    let handle = sockets.add(sock);
-
-    let (up_tx, up_rx) = mpsc::channel::<UpMsg>(CHAN_CAP);
-    let (down_tx, down_rx) = mpsc::channel::<DownMsg>(CHAN_CAP);
-    let id = *next_sess_id;
-    *next_sess_id += 1;
-    sessions.insert(
-        id,
-        Sess {
-            kind: SessKind::Udp { handle },
-            up_tx,
-            down_rx,
-            closed: false,
-        },
-    );
-
-    Ok((up_rx, down_tx))
-}
-
-/// 会话泵：应用下行 → socket 缓冲；socket 上行 → 应用通道。
-fn pump_sessions(
-    _iface: &mut Interface,
-    sockets: &mut SocketSet<'_>,
-    sessions: &mut HashMap<u64, Sess>,
+async fn flush_encapsulate_tx(
+    udp: &tokio::net::UdpSocket,
+    tunn: &std::sync::Mutex<boringtun::noise::Tunn>,
+    q: &SharedQueues,
 ) {
-    let mut reaped: Vec<u64> = Vec::new();
-    for (id, sess) in sessions.iter_mut() {
-        match &mut sess.kind {
-            SessKind::Udp { handle } => {
-                let sock = sockets.get_mut::<smoltcp::socket::udp::Socket>(*handle);
-                // 应用 → 栈
-                loop {
-                    if !sock.can_send() {
-                        break;
-                    }
-                    match sess.down_rx.try_recv() {
-                        Ok(DownMsg::Udp { dst, data }) => {
-                            let remote = IpEndpoint::from(dst);
-                            if let Err(e) = sock.send_slice(&data, remote) {
-                                warn!("wireguard udp send_slice: {e:?}");
-                            }
-                        }
-                        _ => break,
-                    }
+    use boringtun::noise::TunnResult;
+    // tx 队列 → encapsulate → UDP（每包一次；encapsulate 不像
+    // decapsulate 那样需要空包续调——空 src 会被当作 keepalive 无限产出）
+    let to_send = {
+        let mut tunn = tunn.lock().unwrap();
+        let mut enc = vec![0u8; 65535];
+        let mut to_send = Vec::new();
+        let mut txq = q.tx.lock().unwrap();
+        while let Some(pkt) = txq.pop_front() {
+            match tunn.encapsulate(&pkt, &mut enc) {
+                TunnResult::WriteToNetwork(p) => to_send.push(p.to_vec()),
+                TunnResult::Done => {}
+                TunnResult::Err(e) => {
+                    warn!("wireguard encapsulate: {e:?}");
                 }
-                // 栈 → 应用
-                if sess.up_tx.capacity() > 0 {
-                    let mut buf = [0u8; 64 * 1024];
-                    loop {
-                        match sock.recv_slice(&mut buf) {
-                            Ok((0, _)) => break,
-                            Ok((n, meta)) => {
-                                let src = endpoint_to_std(meta.endpoint);
-                                let msg = UpMsg::Udp {
-                                    src,
-                                    data: Bytes::copy_from_slice(&buf[..n]),
-                                };
-                                if sess.up_tx.try_send(msg).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                continue;
-            }
-            SessKind::Tcp { handle, pending } => {
-                let sock = sockets.get_mut::<tcp::Socket>(*handle);
-                // 应用 → 栈（先冲上轮部分写入的残留）
-                while sock.can_send() {
-                    if let Some(p) = pending.take() {
-                        match sock.send_slice(&p) {
-                            Ok(n) if n == p.len() => continue,
-                            Ok(n) => {
-                                *pending = Some(p[n..].to_vec());
-                                break;
-                            }
-                            Err(e) => {
-                                warn!("wireguard pump pending err: {e:?}");
-                                sess.closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    match sess.down_rx.try_recv() {
-                        Ok(DownMsg::Tcp(data)) => {
-                            match sock.send_slice(&data) {
-                                Ok(n) if n == data.len() => {}
-                                Ok(n) => {
-                                    // 部分写入（缓冲满）：未发部分暂存，下轮续写
-                                    *pending = Some(data[n..].to_vec());
-                                    break;
-                                }
-                                Err(e) => {
-                                    warn!("wireguard pump send err: {e:?}");
-                                    sess.closed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            // 应用侧写完：半关闭（发 FIN）
-                            sock.close();
-                            break;
-                        }
-                        Ok(_) => {}
-                    }
-                }
-                // 栈 → 应用（通道满时不取，数据留在 socket 缓冲待下轮）
-                loop {
-                    if !sock.may_recv() {
-                        if sock.state() == tcp::State::Closed {
-                            sess.closed = true;
-                        }
-                        break;
-                    }
-                    if sess.up_tx.capacity() == 0 {
-                        break;
-                    }
-                    let mut buf = [0u8; 64 * 1024];
-                    match sock.recv_slice(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            match sess
-                                .up_tx
-                                .try_send(UpMsg::Tcp(Bytes::copy_from_slice(&buf[..n])))
-                            {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => break,
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    sess.closed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                    // 尽量搬空
-                }
-                if sess.closed {
-                    reaped.push(*id);
-                }
+                _ => {}
             }
         }
-    }
-    for id in reaped {
-        if let Some(s) = sessions.remove(&id) {
-            match s.kind {
-                SessKind::Tcp { handle, .. } | SessKind::Udp { handle } => {
-                    sockets.remove(handle);
-                }
-            }
-        }
-    }
-}
-
-/// smoltcp IpEndpoint → std SocketAddr
-fn endpoint_to_std(ep: smoltcp::wire::IpEndpoint) -> SocketAddr {
-    match ep.addr {
-        IpAddress::Ipv4(v4) => SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4.0)),
-            ep.port,
-        ),
-        IpAddress::Ipv6(v6) => SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6.0)),
-            ep.port,
-        ),
-    }
-}
-
-/// UDP 会话连接：数据报直达栈内 UDP socket，dst 动态携带（多点目标）。
-pub struct WgUdpConn {
-    up_rx: mpsc::Receiver<UpMsg>,
-    down_tx: mpsc::Sender<DownMsg>,
-    /// 隧道内本机地址（回包 UdpPacket.dst 填充）
-    local: SocketAddr,
-    /// 会话目标是域名时的已解析地址（栈内只能走 IP）
-    fixed_dst: Option<SocketAddr>,
-}
-
-#[async_trait::async_trait]
-impl PacketConn for WgUdpConn {
-    async fn send(&self, pkt: &UdpPacket) -> Result<()> {
-        self.down_tx
-            .send(DownMsg::Udp {
-                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
-                data: pkt.data.to_vec(),
-            })
-            .await
-            .map_err(|_| Error::ProtoMsg("wireguard UDP 会话已关闭".into()))
-    }
-
-    async fn recv(&mut self) -> Result<UdpPacket> {
-        loop {
-            match self.up_rx.recv().await {
-                Some(UpMsg::Udp { src, data }) => {
-                    return Ok(UdpPacket {
-                        src,
-                        dst: self.local,
-                        data,
-                    });
-                }
-                Some(UpMsg::Tcp(_)) => continue,
-                None => return Err(Error::ProtoMsg("wireguard UDP 会话已关闭".into())),
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 会话流（AsyncRead/AsyncWrite）
-// ---------------------------------------------------------------------------
-
-pub struct WgTcpStream {
-    up_rx: Pin<Box<mpsc::Receiver<UpMsg>>>,
-    down_tx: Pin<Box<mpsc::Sender<DownMsg>>>,
-    /// 满时的 reserve future（慢路径缓存）
-    cur: Option<Bytes>,
-    eof: bool,
-    err: Option<std::io::Error>,
-}
-
-impl vp_core::ProxyStream for WgTcpStream {}
-
-impl WgTcpStream {
-    fn new(up_rx: mpsc::Receiver<UpMsg>, down_tx: mpsc::Sender<DownMsg>) -> Self {
-        WgTcpStream {
-            up_rx: Box::pin(up_rx),
-            down_tx: Box::pin(down_tx),
-            cur: None,
-            eof: false,
-            err: None,
-        }
-    }
-}
-
-impl AsyncRead for WgTcpStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        if let Some(e) = this.err.take() {
-            return Poll::Ready(Err(e));
-        }
-        loop {
-            if let Some(cur) = this.cur.as_mut() {
-                let n = cur.len().min(buf.remaining());
-                buf.put_slice(&cur[..n]);
-                cur.advance(n);
-                if cur.is_empty() {
-                    this.cur = None;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            if this.eof {
-                return Poll::Ready(Ok(()));
-            }
-            match Pin::new(&mut this.up_rx).poll_recv(cx) {
-                Poll::Ready(Some(UpMsg::Tcp(b))) => {
-                    if b.is_empty() {
-                        this.eof = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.cur = Some(b);
-                }
-                Poll::Ready(Some(UpMsg::Udp { .. })) => continue,
-                Poll::Ready(None) => {
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-impl AsyncWrite for WgTcpStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = &mut *self;
-        // 快路径 try_send；满时唤醒重试（栈任务 ≤1ms 后泵走数据）
-        match this.down_tx.try_send(DownMsg::Tcp(buf.to_vec())) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "wireguard 会话已关闭",
-                )));
-            }
-        }
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // drop 时 sender 关闭，pump 侧发 FIN
-        Poll::Ready(Ok(()))
+        to_send
+    };
+    for p in to_send {
+        let _ = udp.send(&p).await;
     }
 }
 
@@ -812,14 +326,34 @@ impl AsyncWrite for WgTcpStream {
 pub struct WgOutbound {
     name: Arc<str>,
     core: Arc<WgCore>,
-    direct: Arc<DirectOutbound>,
+    resolver: Arc<Resolver>,
+    ip_version: Option<IpVersion>,
     udp: bool,
 }
 
 impl WgOutbound {
     pub fn new_named(name: &str, cfg: &WgCfg, resolver: Arc<Resolver>) -> Result<Self> {
+        Self::new_named_with_opts(name, cfg, resolver, None, None)
+    }
+
+    pub fn new_named_with_opts(
+        name: &str,
+        cfg: &WgCfg,
+        resolver: Arc<Resolver>,
+        ip_version: Option<IpVersion>,
+        socket_opts: Option<vp_transport::SocketOpts>,
+    ) -> Result<Self> {
         let _ = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Config("wireguard 出站必须在 tokio 运行时内构建".to_string()))?;
+        let (local_v4, local_v6) = cfg.resolve_local_addrs()?;
+        let mut effective_opts = socket_opts.unwrap_or_default();
+        if effective_opts.ip_version.is_none() {
+            effective_opts.ip_version = ip_version;
+        }
+        let core_opts = (effective_opts.interface_name.is_some()
+            || effective_opts.routing_mark.is_some()
+            || effective_opts.ip_version.is_some())
+        .then_some(effective_opts);
         let core = WgCore::connect_udp(
             &cfg.server,
             cfg.port,
@@ -827,25 +361,140 @@ impl WgOutbound {
             &cfg.public_key,
             cfg.pre_shared_key.as_deref(),
             cfg.persistent_keepalive,
-            cfg.local_v4()
-                .ok_or_else(|| Error::Config("wireguard ip 字段必须是合法 IPv4".into()))?,
-            cfg.local_v6(),
+            local_v4,
+            local_v6,
+            cfg.mtu,
+            core_opts,
         )?;
         Ok(WgOutbound {
             name: name.into(),
             core,
-            direct: Arc::new(DirectOutbound::new(resolver, false)),
+            resolver,
+            ip_version,
             udp: cfg.udp,
         })
     }
 
+    fn effective_family_bounds(&self) -> Result<(bool, bool)> {
+        let has_v4 = self.core.local_v4.is_some();
+        let has_v6 = self.core.local_v6.is_some();
+        let allow_v4 = has_v4 && self.ip_version.is_none_or(|v| v.allows_v4());
+        let allow_v6 = has_v6 && self.ip_version.is_none_or(|v| v.allows_v6());
+        if !allow_v4 && !allow_v6 {
+            return Err(Error::Config(
+                "wireguard 隧道地址族与节点 ip-version 策略不兼容".into(),
+            ));
+        }
+        Ok((allow_v4, allow_v6))
+    }
+
     async fn resolve(&self, dst: &DstAddr) -> Result<SocketAddr> {
-        self.direct
-            .resolve(dst)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Addr(format!("wireguard 解析 {dst} 无结果")))
+        let (allow_v4, allow_v6) = self.effective_family_bounds()?;
+        let filter_addrs = |addrs: Vec<SocketAddr>| -> Vec<SocketAddr> {
+            let filtered: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(|a| (a.is_ipv4() && allow_v4) || (a.is_ipv6() && allow_v6))
+                .collect();
+            match self.ip_version {
+                Some(iv) => iv.filter_and_sort_addrs(filtered),
+                None => filtered,
+            }
+        };
+
+        match &dst.host {
+            Host::Ip(ip) => {
+                if ip.is_ipv4() && self.core.local_v4.is_none() {
+                    return Err(Error::Config(
+                        "wireguard 未配置 ip (IPv4) 隧道地址，无法连接 IPv4 目标".into(),
+                    ));
+                }
+                if ip.is_ipv6() && self.core.local_v6.is_none() {
+                    return Err(Error::Config(
+                        "wireguard 未配置 ipv6 隧道地址，无法连接 IPv6 目标".into(),
+                    ));
+                }
+                Ok(SocketAddr::new(*ip, dst.port))
+            }
+            Host::Domain(domain) => {
+                let mut candidates: Vec<SocketAddr> = Vec::new();
+                let mut nxdomain = false;
+                let collect_res = |res: Result<Arc<Vec<IpAddr>>>,
+                                   candidates: &mut Vec<SocketAddr>,
+                                   nxdomain: &mut bool| {
+                    match res {
+                        Ok(ips) => candidates
+                            .extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, dst.port))),
+                        Err(Error::DnsCode(3)) => *nxdomain = true,
+                        Err(Error::Dns(ref msg)) if msg.contains("NXDOMAIN") => *nxdomain = true,
+                        Err(_) => {}
+                    }
+                };
+                match (allow_v4, allow_v6) {
+                    (true, true) => {
+                        let (r4, r6) = tokio::join!(
+                            self.resolver.resolve_domain(domain, false),
+                            self.resolver.resolve_domain(domain, true)
+                        );
+                        if matches!(self.ip_version, Some(IpVersion::Ipv6Prefer)) {
+                            collect_res(r6, &mut candidates, &mut nxdomain);
+                            collect_res(r4, &mut candidates, &mut nxdomain);
+                        } else {
+                            collect_res(r4, &mut candidates, &mut nxdomain);
+                            collect_res(r6, &mut candidates, &mut nxdomain);
+                        }
+                    }
+                    (false, true) => {
+                        collect_res(
+                            self.resolver.resolve_domain(domain, true).await,
+                            &mut candidates,
+                            &mut nxdomain,
+                        );
+                    }
+                    (true, false) => {
+                        collect_res(
+                            self.resolver.resolve_domain(domain, false).await,
+                            &mut candidates,
+                            &mut nxdomain,
+                        );
+                    }
+                    (false, false) => {}
+                }
+
+                let mut filtered = filter_addrs(candidates);
+                if filtered.is_empty() && !nxdomain {
+                    if let Ok(lookup) = tokio::net::lookup_host((domain.as_str(), dst.port)).await {
+                        let non_fake: Vec<SocketAddr> =
+                            lookup.filter(|a| !is_fake_ip_addr(a.ip())).collect();
+                        filtered = filter_addrs(non_fake);
+                    }
+                }
+                filtered
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::Addr(format!("wireguard 解析 {dst} 无可用地址")))
+            }
+        }
+    }
+
+    fn local_udp_addr_for(&self, target: Option<SocketAddr>, dst: &DstAddr) -> Result<SocketAddr> {
+        let prefer_v6 = target
+            .map(|a| a.is_ipv6())
+            .unwrap_or_else(|| match &dst.host {
+                Host::Ip(ip) => ip.is_ipv6(),
+                Host::Domain(_) => self.core.local_v4.is_none(),
+            });
+        if prefer_v6 {
+            if let Some(v6) = self.core.local_v6 {
+                return Ok(SocketAddr::new(IpAddr::V6(v6), 0));
+            }
+        }
+        if let Some(v4) = self.core.local_v4 {
+            return Ok(SocketAddr::new(IpAddr::V4(v4), 0));
+        }
+        if let Some(v6) = self.core.local_v6 {
+            return Ok(SocketAddr::new(IpAddr::V6(v6), 0));
+        }
+        Err(Error::Config("wireguard 缺少有效隧道地址".into()))
     }
 }
 
@@ -857,6 +506,7 @@ impl Outbound for WgOutbound {
 
     async fn connect_stream(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn ProxyStream>> {
         let saddr = self.resolve(dst).await?;
+        debug!("wireguard TCP {} 解析为 {saddr}", dst);
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<SessionInner>();
         self.core
             .cmd_tx
@@ -869,15 +519,19 @@ impl Outbound for WgOutbound {
         let (up_rx, down_tx) = reply_rx
             .await
             .map_err(|_| Error::Proto("wireguard 隧道任务已退出"))??;
-        Ok(Box::new(WgTcpStream::new(up_rx, down_tx)))
+        Ok(Box::new(IpStackTcpStream::new(up_rx, down_tx)))
     }
 
     async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
-        // 隧道内栈只认 IP：会话目标是域名时先解析，别把 Fake-IP 塞进 WireGuard
-        let fixed = crate::udp_target::ip_only_session_target(dst).await?;
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<
-            Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)>,
-        >();
+        // 隧道内栈只认 IP：会话目标是域名时先按 ip-version / 隧道地址族解析，别把 Fake-IP 塞进 WireGuard
+        let fixed = match &dst.host {
+            Host::Domain(_) => Some(self.resolve(dst).await?),
+            Host::Ip(_) => {
+                let _ = self.resolve(dst).await?;
+                None
+            }
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<SessionInner>();
         self.core
             .cmd_tx
             .send(Cmd::ConnectUdp { reply: reply_tx })
@@ -886,12 +540,12 @@ impl Outbound for WgOutbound {
         let (up_rx, down_tx) = reply_rx
             .await
             .map_err(|_| Error::ProtoMsg("wireguard 隧道任务已退出".into()))??;
-        Ok(Box::new(WgUdpConn {
-            up_rx,
-            down_tx,
-            local: SocketAddr::new(std::net::IpAddr::V4(self.core.local_v4), 0),
-            fixed_dst: fixed,
-        }))
+        let local = self.local_udp_addr_for(fixed, dst)?;
+        Ok(Box::new(
+            IpStackPacketConn::new(up_rx, down_tx, local)
+                .with_fixed_dst(fixed)
+                .with_allowed_families(self.core.local_v4.is_some(), self.core.local_v6.is_some()),
+        ))
     }
 
     fn support_udp(&self) -> bool {
@@ -903,10 +557,35 @@ impl Outbound for WgOutbound {
     }
 }
 
+fn is_fake_ip_addr(ip: IpAddr) -> bool {
+    if vp_dns::reverse_fake_ip(ip).is_some() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            (seg[0] & 0xffc0) == 0xfc00 && (seg[1] & 0xc000) == 0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boringtun::noise::Tunn as ServerTunn;
+    use boringtun::noise::{Tunn as ServerTunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+    use smoltcp::socket::tcp;
+    use smoltcp::time::Instant as SmolInstant;
+    use smoltcp::wire::IpCidr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
+
+    use crate::ip_stack::{QueueDevice, SOCK_BUF, TICK};
 
     struct NetDebug;
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -914,9 +593,7 @@ mod tests {
         fn enabled(&self, meta: &log::Metadata) -> bool {
             meta.level() <= log::Level::Trace
         }
-        fn log(&self, record: &log::Record) {
-            if record.target().contains("smoltcp") {}
-        }
+        fn log(&self, _record: &log::Record) {}
         fn flush(&self) {}
     }
     fn init_log() {
@@ -925,30 +602,35 @@ mod tests {
             log::set_max_level(log::LevelFilter::Trace);
         });
     }
-    use boringtun::noise::TunnResult;
-    use boringtun::x25519::{PublicKey, StaticSecret};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UdpSocket;
 
     const SERVER_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
     const CLIENT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+    const SERVER_TUN_V6: Ipv6Addr = Ipv6Addr::new(0x2a11, 0x06c7, 0x0f06, 0x0060, 0, 0, 0, 1);
+    const CLIENT_TUN_V6: Ipv6Addr = Ipv6Addr::new(0x2a11, 0x06c7, 0x0f06, 0x0060, 0, 0, 0, 2);
     const ECHO_PORT: u16 = 9091;
 
-    /// WG 服务端任务：UDP ↔ Tunn(服务端角色) ↔ smoltcp 栈 TCP echo。
-    async fn wg_server_task(udp: UdpSocket, mut tunn: ServerTunn, _client_pub: PublicKey) {
-        let q = Arc::new(SharedQueues {
-            rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            tx: std::sync::Mutex::new(std::collections::VecDeque::new()),
-        });
-        let mut device = QueueDevice { q: q.clone() };
+    /// WG 服务端任务：UDP ↔ Tunn(服务端角色) ↔ smoltcp 栈 TCP/UDP echo（支持 V4 与纯 V6）。
+    async fn wg_server_task(
+        udp: UdpSocket,
+        mut tunn: ServerTunn,
+        tun_v4: Option<Ipv4Addr>,
+        tun_v6: Option<Ipv6Addr>,
+    ) {
+        let q = Arc::new(SharedQueues::new());
+        let mut device = QueueDevice {
+            q: q.clone(),
+            mtu: MTU as usize,
+        };
         let mut config = IfaceConfig::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = 42;
         let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(
-                SERVER_TUN_IP.into(),
-                24,
-            )));
+            if let Some(v4) = tun_v4 {
+                let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(v4.into(), 24)));
+            }
+            if let Some(v6) = tun_v6 {
+                let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6.into(), 64)));
+            }
         });
         let mut sockets = SocketSet::new(vec![]);
         let mut udp_echo = smoltcp::socket::udp::Socket::new(
@@ -1054,12 +736,9 @@ mod tests {
     #[tokio::test]
     async fn wg_e2e_loopback() {
         init_log();
-        // 密钥对
-        let (server_priv, _server_pub, _server_priv_b64, server_pub_b64) = gen_keypair();
-        let (client_priv, client_pub, client_priv_b64, client_pub_b64) = gen_keypair();
-        let _ = (server_priv, client_priv);
+        let (server_priv, _, _, server_pub_b64) = gen_keypair();
+        let (_, client_pub, client_priv_b64, _) = gen_keypair();
 
-        // 服务端 UDP + Tunn
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_port = udp.local_addr().unwrap().port();
         let index = WG_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1077,13 +756,8 @@ mod tests {
             Some(rate_limiter),
         )
         .unwrap();
-        tokio::spawn(wg_server_task(
-            udp,
-            server_tunn,
-            PublicKey::from(client_pub),
-        ));
+        tokio::spawn(wg_server_task(udp, server_tunn, Some(SERVER_TUN_IP), None));
 
-        // 客户端出站
         let cfg = WgCfg {
             server: "127.0.0.1".into(),
             port: server_port,
@@ -1091,7 +765,7 @@ mod tests {
             public_key: server_pub_b64,
             pre_shared_key: None,
             persistent_keepalive: None,
-            ip: CLIENT_TUN_IP.to_string(),
+            ip: Some(CLIENT_TUN_IP.to_string()),
             ipv6: None,
             udp: true,
             mtu: None,
@@ -1107,7 +781,6 @@ mod tests {
         .unwrap()
         .expect("wg 连接应成功");
 
-        // 数据往返（先等稳定：排除 SYN-SENT 排队段）
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         s.write_all(b"wg-e2e-ping-16b!").await.unwrap();
         let mut buf = [0u8; 16];
@@ -1117,13 +790,11 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"wg-e2e-ping-16b!");
 
-        // 大数据往返（256KB，分块写）
         let big: Vec<u8> = (0..262_144u32).map(|i| (i % 253) as u8).collect();
         let half = big.len() / 2;
         s.write_all(&big[..half]).await.unwrap();
         let mut echo = vec![0u8; big.len()];
         let mut got = 0;
-        // 边写边读：先读一半再写另一半，避免缓冲死锁
         s.write_all(&big[half..]).await.unwrap();
         while got < big.len() {
             let n =
@@ -1136,7 +807,6 @@ mod tests {
         }
         assert_eq!(echo, big, "大数据回显应逐字节一致");
 
-        // UDP 往返
         assert!(out.support_udp());
         let mut conn = out
             .connect_packet(&sess, &dst)
@@ -1155,6 +825,160 @@ mod tests {
             .unwrap();
         assert_eq!(pong.data.as_ref(), b"wg-udp-ping");
         assert_eq!(pong.src.port(), 5353, "回包源端口应为 5353");
-        let _ = client_pub_b64;
+    }
+
+    #[tokio::test]
+    async fn wg_ipv6_only_e2e_loopback() {
+        init_log();
+        let (server_priv, _, _, server_pub_b64) = gen_keypair();
+        let (_, client_pub, client_priv_b64, _) = gen_keypair();
+
+        // 若运行环境未启用 IPv6 loopback（如极少数容器），则跳过外层 ::1 绑定测试
+        let Ok(udp) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let server_port = udp.local_addr().unwrap().port();
+        let index = WG_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let server_pub = PublicKey::from(&StaticSecret::from(server_priv));
+        let rate_limiter = Arc::new(boringtun::noise::rate_limiter::RateLimiter::new(
+            &server_pub,
+            1024,
+        ));
+        let server_tunn = ServerTunn::new(
+            StaticSecret::from(server_priv),
+            PublicKey::from(client_pub),
+            None,
+            None,
+            index,
+            Some(rate_limiter),
+        )
+        .unwrap();
+        tokio::spawn(wg_server_task(udp, server_tunn, None, Some(SERVER_TUN_V6)));
+
+        let cfg = WgCfg {
+            server: "::1".into(),
+            port: server_port,
+            private_key: client_priv_b64,
+            public_key: server_pub_b64,
+            pre_shared_key: None,
+            persistent_keepalive: None,
+            ip: None,
+            ipv6: Some(format!("{CLIENT_TUN_V6}/128")),
+            udp: true,
+            mtu: Some(1280),
+        };
+        let out = WgOutbound::new_named_with_opts(
+            "wg-v6-only",
+            &cfg,
+            Arc::new(Resolver::system()),
+            Some(IpVersion::Ipv6),
+            Some(vp_transport::SocketOpts {
+                ip_version: Some(IpVersion::Ipv6),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        // 纯 IPv6 WireGuard 应拒绝无本地 IPv4 地址的 IPv4 目标
+        let v4_dst = DstAddr::ip("1.1.1.1".parse().unwrap(), 80);
+        let v4_sess = Session::new_tcp("t".into(), None, v4_dst.clone());
+        assert!(out.connect_stream(&v4_sess, &v4_dst).await.is_err());
+
+        // TCP over 纯 IPv6 WireGuard
+        let dst = DstAddr::ip(SERVER_TUN_V6.into(), ECHO_PORT);
+        let sess = Session::new_tcp("t".into(), None, dst.clone());
+        let mut s = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            out.connect_stream(&sess, &dst),
+        )
+        .await
+        .unwrap()
+        .expect("纯 IPv6 wireguard TCP 连接应成功");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        s.write_all(b"wg-v6-tcp-ping!!").await.unwrap();
+        let mut buf = [0u8; 16];
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"wg-v6-tcp-ping!!");
+
+        // UDP over 纯 IPv6 WireGuard
+        let mut conn = out
+            .connect_packet(&sess, &dst)
+            .await
+            .expect("纯 IPv6 wireguard UDP 应可用");
+        conn.send(&vp_core::stream::UdpPacket {
+            src: "[::]:0".parse().unwrap(),
+            dst: SocketAddr::new(SERVER_TUN_V6.into(), 5353),
+            data: b"wg-v6-udp-ping".to_vec().into(),
+        })
+        .await
+        .unwrap();
+        let pong = tokio::time::timeout(std::time::Duration::from_secs(5), conn.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong.data.as_ref(), b"wg-v6-udp-ping");
+        assert_eq!(pong.src.port(), 5353);
+
+        // 纯 IPv6 WireGuard UDP 发送 IPv4 目标数据报应显式报错（而非静默丢弃）
+        let v4_pkt_err = conn
+            .send(&vp_core::stream::UdpPacket {
+                src: "[::]:0".parse().unwrap(),
+                dst: "1.1.1.1:53".parse().unwrap(),
+                data: b"x".to_vec().into(),
+            })
+            .await;
+        assert!(v4_pkt_err.is_err());
+
+        // Fake-IP 识别防护（防止 OS DNS 回落把 Fake-IP 注入隧道）
+        assert!(is_fake_ip_addr("198.18.0.5".parse().unwrap()));
+        assert!(is_fake_ip_addr("fc00::1".parse().unwrap()));
+        assert!(!is_fake_ip_addr("1.1.1.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn wg_resolve_honors_ip_version_on_dual_stack_domain() {
+        let (_s_priv, _, _, server_pub_b64) = gen_keypair();
+        let (_c_priv, _, client_priv_b64, _) = gen_keypair();
+        let cfg = WgCfg {
+            server: "127.0.0.1".into(),
+            port: 51820,
+            private_key: client_priv_b64,
+            public_key: server_pub_b64,
+            pre_shared_key: None,
+            persistent_keepalive: None,
+            ip: Some("172.16.0.2".into()),
+            ipv6: Some("2a11:6c7:f06:60::2".into()),
+            udp: true,
+            mtu: None,
+        };
+        let resolver = Arc::new(Resolver::system());
+        let out_v6 = WgOutbound::new_named_with_opts(
+            "wg-prefer-v6",
+            &cfg,
+            resolver.clone(),
+            Some(IpVersion::Ipv6),
+            None,
+        )
+        .unwrap();
+        let localhost = DstAddr::new("localhost", 443);
+        // 若系统 hosts/resolver 返回 ::1，应严格选出 IPv6；若无 IPv6 hosts 也绝不能回退 127.0.0.1
+        if let Ok(addr) = out_v6.resolve(&localhost).await {
+            assert!(addr.is_ipv6(), "ip-version=ipv6 绝不能返回 IPv4: {addr}");
+        }
+
+        let out_v4 = WgOutbound::new_named_with_opts(
+            "wg-v4-only",
+            &cfg,
+            resolver,
+            Some(IpVersion::Ipv4),
+            None,
+        )
+        .unwrap();
+        let addr_v4 = out_v4.resolve(&localhost).await.expect("localhost ipv4");
+        assert!(addr_v4.is_ipv4());
     }
 }

@@ -60,6 +60,7 @@ impl Config {
             bind_interface: None,
             udp_over_tcp: None,
             smux: None,
+            ip_version: None,
         });
         outbounds.push(OutboundSpec {
             name: "REJECT".into(),
@@ -70,6 +71,7 @@ impl Config {
             bind_interface: None,
             udp_over_tcp: None,
             smux: None,
+            ip_version: None,
         });
         for p in self.proxies {
             outbounds.push(lower_proxy_cfg(p));
@@ -1082,6 +1084,7 @@ fn lower_proxy_cfg(p: ProxyCfg) -> OutboundSpec {
         bind_interface: p.interface_name,
         udp_over_tcp: uot,
         smux,
+        ip_version: p.ip_version,
     }
 }
 
@@ -1914,6 +1917,7 @@ impl From<OutboundSpec> for ProxyCfg {
             smux,
             interface_name: spec.bind_interface,
             routing_mark: spec.routing_mark,
+            ip_version: spec.ip_version,
             kind,
         }
     }

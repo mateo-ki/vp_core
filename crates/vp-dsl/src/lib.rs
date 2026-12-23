@@ -527,6 +527,7 @@ node "hu-node" vless {
             bind_interface: None,
             udp_over_tcp: None,
             smux: None,
+            ip_version: None,
         };
 
         let outbounds = vec![
@@ -788,7 +789,7 @@ node "hu-node" vless {
                 OutboundKind::Wireguard {
                     server: "9.9.9.9".into(),
                     port: 51820,
-                    ip: "172.16.0.2".into(),
+                    ip: Some("172.16.0.2".into()),
                     ipv6: Some("fd00::2".into()),
                     private_key: "wg-priv".into(),
                     public_key: "wg-pub".into(),
@@ -800,6 +801,29 @@ node "hu-node" vless {
                 },
                 tr(plain.clone()),
             ),
+            OutboundSpec {
+                name: "n-wg-v6-only".into(),
+                kind: OutboundKind::Wireguard {
+                    server: "2001:db8::1".into(),
+                    port: 20066,
+                    ip: None,
+                    ipv6: Some("2a11:6c7:f06:60::2".into()),
+                    private_key: "wg-priv".into(),
+                    public_key: "wg-pub".into(),
+                    preshared_key: None,
+                    mtu: None,
+                    reserved: None,
+                    workers: None,
+                    udp: true,
+                },
+                transport: tr(plain.clone()),
+                dialer_proxy: None,
+                routing_mark: None,
+                bind_interface: None,
+                udp_over_tcp: None,
+                smux: None,
+                ip_version: Some(vp_common::IpVersion::Ipv6),
+            },
             node(
                 "n-tailscale",
                 OutboundKind::Tailscale {
@@ -1018,6 +1042,7 @@ node "hu-node" vless {
                 max_streams: Some(8),
                 padding: true,
             }),
+            ip_version: Some(vp_common::IpVersion::Ipv6Prefer),
         };
         let ir = VpIr {
             outbounds: vec![ob],
@@ -1028,10 +1053,43 @@ node "hu-node" vless {
         assert!(dsl.contains("udp_over_tcp: 2"), "uot V2 应序列化为 2");
         assert!(dsl.contains("smux: {"), "smux 应序列化");
         assert!(dsl.contains("dialer_proxy: \"upstream-group\""));
+        assert!(dsl.contains("ip_version: \"ipv6-prefer\""));
 
         let rt = parse(&dsl).expect("元字段往返解析成功");
         let got = rt.outbounds.iter().find(|o| o.name == "n-meta").unwrap();
         assert_eq!(&ir.outbounds[0], got, "元字段往返不一致\n{dsl}");
+    }
+
+    #[test]
+    fn test_wireguard_ipv6_only_and_ip_version_hyphen_dsl() {
+        use vp_ir::outbound::OutboundKind;
+        let dsl = r#"
+node "uk-wg-ipv6" wireguard {
+    server: "444"
+    port: 20066
+    # ip: "172.16.0.2"
+    ipv6: "2a11:6c7:f06:60::2"
+    private_key: "555="
+    public_key: "92555="
+    ip-version: "ipv6"
+    udp: true
+}
+"#;
+        let ir = parse(dsl).expect("仅有 ipv6 与 ip-version 的 wireguard DSL 应解析成功");
+        let ob = ir
+            .outbounds
+            .iter()
+            .find(|o| o.name == "uk-wg-ipv6")
+            .expect("uk-wg-ipv6 应存在");
+        assert_eq!(ob.ip_version, Some(vp_common::IpVersion::Ipv6));
+        match &ob.kind {
+            OutboundKind::Wireguard { ip, ipv6, udp, .. } => {
+                assert_eq!(ip, &None, "仅配置 ipv6 且注释掉 ip 时不得自动注入 10.0.0.2");
+                assert_eq!(ipv6.as_deref(), Some("2a11:6c7:f06:60::2"));
+                assert!(*udp);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
     }
 
     #[test]

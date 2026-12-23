@@ -555,11 +555,23 @@ pub fn build_outbound_eager(cfg: &ProxyCfg, deps: &OutboundDeps) -> Result<Arc<d
                 sni: sni.clone(),
             },
         )),
-        ProxyKind::Wireguard(wg) => Arc::new(wireguard::WgOutbound::new_named(
-            cfg.name.as_str(),
-            wg,
-            deps.dns.clone(),
-        )?),
+        ProxyKind::Wireguard(wg) => {
+            let socket_opts = (cfg.interface_name.is_some()
+                || cfg.routing_mark.is_some()
+                || cfg.ip_version.is_some())
+            .then(|| vp_transport::SocketOpts {
+                interface_name: cfg.interface_name.clone(),
+                routing_mark: cfg.routing_mark,
+                ip_version: cfg.ip_version,
+            });
+            Arc::new(wireguard::WgOutbound::new_named_with_opts(
+                cfg.name.as_str(),
+                wg,
+                deps.dns.clone(),
+                cfg.ip_version,
+                socket_opts,
+            )?)
+        }
         ProxyKind::Ss(ss) => build_ss(cfg.name.as_str(), ss)?,
         ProxyKind::Ssr(s) => Arc::new(ssr::SsrOutbound::new_named(
             cfg.name.as_str(),
@@ -622,16 +634,18 @@ pub fn build_outbound_eager(cfg: &ProxyCfg, deps: &OutboundDeps) -> Result<Arc<d
             }
         }
     };
-    // 节点独立网络绑定包装（仅在节点显式配置了 interface-name 或 routing-mark 时生效）
-    let o = if cfg.interface_name.is_some() || cfg.routing_mark.is_some() {
-        let opts = vp_transport::SocketOpts {
-            interface_name: cfg.interface_name.clone(),
-            routing_mark: cfg.routing_mark,
+    // 节点独立网络绑定与 IP 版本策略包装（显式配置了 interface-name、routing-mark 或 ip-version 时生效）
+    let o =
+        if cfg.interface_name.is_some() || cfg.routing_mark.is_some() || cfg.ip_version.is_some() {
+            let opts = vp_transport::SocketOpts {
+                interface_name: cfg.interface_name.clone(),
+                routing_mark: cfg.routing_mark,
+                ip_version: cfg.ip_version,
+            };
+            Arc::new(BoundOutbound::new(o, opts))
+        } else {
+            o
         };
-        Arc::new(BoundOutbound::new(o, opts))
-    } else {
-        o
-    };
     Ok(o)
 }
 

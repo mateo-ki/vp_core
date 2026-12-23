@@ -11,6 +11,8 @@ pub struct OutboundSpec {
     pub bind_interface: Option<String>,
     pub udp_over_tcp: Option<UotVersion>,
     pub smux: Option<SmuxSpec>,
+    #[serde(default)]
+    pub ip_version: Option<vp_common::IpVersion>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +130,7 @@ pub enum OutboundKind {
     Wireguard {
         server: String,
         port: u16,
-        ip: String,
+        ip: Option<String>,
         ipv6: Option<String>,
         private_key: String,
         public_key: String,

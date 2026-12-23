@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Config, is_builtin};
+use crate::model::{Config, ProxyKind, is_builtin};
 
 pub fn validate(cfg: &Config) -> Result<(), Vec<String>> {
     let mut errs = Vec::new();
@@ -25,13 +25,18 @@ pub fn validate(cfg: &Config) -> Result<(), Vec<String>> {
         }
     }
 
-    // 2. 节点命名
+    // 2. 节点命名与基础协议参数
     let mut names: HashSet<&str> = HashSet::new();
     for (i, p) in cfg.proxies.iter().enumerate() {
         if p.name.is_empty() {
             errs.push(format!("proxies[{i}].name 为空"));
         } else if !names.insert(&p.name) {
             errs.push(format!("proxies[{i}].name {:?} 重复", p.name));
+        }
+        if let ProxyKind::Wireguard(wg) = &p.kind {
+            if let Err(e) = wg.resolve_local_addrs() {
+                errs.push(format!("proxies[{i}] ({:?}): {e}", p.name));
+            }
         }
     }
 

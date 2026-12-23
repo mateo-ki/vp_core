@@ -17,6 +17,7 @@ pub fn lower_to_ir(blocks: Vec<Block>) -> Result<VpIr, String> {
             bind_interface: None,
             udp_over_tcp: None,
             smux: None,
+            ip_version: None,
         },
         OutboundSpec {
             name: "REJECT".into(),
@@ -27,6 +28,7 @@ pub fn lower_to_ir(blocks: Vec<Block>) -> Result<VpIr, String> {
             bind_interface: None,
             udp_over_tcp: None,
             smux: None,
+            ip_version: None,
         },
     ];
     let mut groups = Vec::new();
@@ -946,15 +948,25 @@ fn lower_node(
             }
         }
         "wireguard" | "wg" => {
-            let ip = map
-                .get("ip")
-                .and_then(|v| v.as_str())
-                .unwrap_or("10.0.0.2")
-                .to_string();
             let ipv6 = map
                 .get("ipv6")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let ip = map
+                .get("ip")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    if ipv6.is_none() {
+                        Some("10.0.0.2".to_string())
+                    } else {
+                        None
+                    }
+                });
             let private_key = map
                 .get("private_key")
                 .or_else(|| map.get("private-key"))
@@ -970,6 +982,8 @@ fn lower_node(
             let preshared_key = map
                 .get("preshared_key")
                 .or_else(|| map.get("preshared-key"))
+                .or_else(|| map.get("pre-shared-key"))
+                .or_else(|| map.get("pre_shared_key"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             let mtu = map.get("mtu").and_then(|v| v.as_u16());
@@ -1008,6 +1022,7 @@ fn lower_node(
                 .get("workers")
                 .and_then(|v| v.as_u32())
                 .map(|n| n as usize);
+            let wg_udp = map.get("udp").and_then(|v| v.as_bool()).unwrap_or(true);
             OutboundKind::Wireguard {
                 server,
                 port,
@@ -1019,7 +1034,7 @@ fn lower_node(
                 mtu,
                 reserved,
                 workers,
-                udp: true,
+                udp: wg_udp,
             }
         }
         "tailscale" => {
@@ -1381,6 +1396,20 @@ fn lower_node(
         }
     });
 
+    let ip_version = match map.get("ip_version").or_else(|| map.get("ip-version")) {
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| format!("节点 '{name}' 的 ip_version 必须是字符串"))?;
+            Some(vp_common::IpVersion::parse(raw).ok_or_else(|| {
+                format!(
+                    "节点 '{name}' 的 ip_version 非法: '{raw}'（应为 dual/ipv4/ipv6/ipv4-prefer/ipv6-prefer）"
+                )
+            })?)
+        }
+        None => None,
+    };
+
     Ok(OutboundSpec {
         name,
         kind,
@@ -1397,6 +1426,7 @@ fn lower_node(
             .map(ToString::to_string),
         udp_over_tcp,
         smux,
+        ip_version,
     })
 }
 

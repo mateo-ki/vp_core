@@ -145,6 +145,13 @@ fn sanitize_proxy_aliases(val: &mut serde_json::Value) {
                     obj.insert("udp_relay_mode".into(), s);
                 }
 
+                // 10b. ip-version / ip_version（两键并存时防 serde duplicate field）
+                let iv1 = obj.remove("ip_version");
+                let iv2 = obj.remove("ip-version");
+                if let Some(iv) = iv1.or(iv2) {
+                    obj.insert("ip_version".into(), iv);
+                }
+
                 // 11. V2Ray 原生/分享链接平铺字段 → Clash 结构化字段
                 //     （2969 个 vmess 用 id/aid/net/scy，7845 个 vless 用 pbk/sid/security）
                 normalize_v2ray_flat_fields(obj);
@@ -858,5 +865,39 @@ rules:
             "EXPR,(host.endsWith(\".google.com\") && dst.port in [80, 443]),PROXY,no-resolve"
         );
         assert_eq!(cfg.rules[3], "MATCH,PROXY");
+    }
+
+    #[test]
+    fn test_wireguard_ipv6_only_yaml_and_ip_version() {
+        let yaml = r#"
+proxies:
+  - name: "uk-wg-ipv6"
+    type: wireguard
+    server: 2001:db8::1
+    port: 20066
+    ipv6: "2a11:6c7:f06:60::2/128"
+    private-key: "priv=="
+    public-key: "pub=="
+    ip-version: ipv6
+    udp: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - uk-wg-ipv6
+rules:
+  - MATCH,PROXY
+"#;
+        let cfg = parse(yaml, Format::Yaml).expect("仅有 ipv6 的 YAML wireguard 配置应解析成功");
+        assert_eq!(cfg.proxies[0].ip_version, Some(vp_common::IpVersion::Ipv6));
+        match &cfg.proxies[0].kind {
+            ProxyKind::Wireguard(w) => {
+                assert_eq!(w.ip, None);
+                let (v4, v6) = w.resolve_local_addrs().expect("ipv6 隧道地址校验应通过");
+                assert_eq!(v4, None);
+                assert_eq!(v6, Some("2a11:6c7:f06:60::2".parse().unwrap()));
+            }
+            other => panic!("期望 wireguard，实际 {other:?}"),
+        }
     }
 }

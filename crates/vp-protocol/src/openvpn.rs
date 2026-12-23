@@ -2372,7 +2372,12 @@ impl OpenVpnOutbound {
         match &dst.host {
             vp_common::Host::Ip(ip) => Ok(SocketAddr::new(*ip, dst.port)),
             vp_common::Host::Domain(d) => {
-                let addrs = vp_transport::resolve_node_addrs(d, dst.port).await?;
+                // OpenVPN 隧道当前为 IPv4-only（local_v4），内部目标解析必须限定 IPv4，
+                // 避免节点外层配置的 ip-version=ipv6 传导进隧道内导致无 IPv6 隧道地址失败
+                let mut opts = vp_transport::current_socket_opts().unwrap_or_default();
+                opts.ip_version = Some(vp_common::IpVersion::Ipv4);
+                let addrs =
+                    vp_transport::resolve_node_addrs_with_opts(d, dst.port, Some(&opts)).await?;
                 addrs
                     .into_iter()
                     .next()

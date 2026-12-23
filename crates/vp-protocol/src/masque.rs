@@ -247,6 +247,7 @@ impl MasqueCore {
         let queues = Arc::new(SharedQueues::new());
         let cfg_clone = cfg.clone();
         let queues_clone = queues.clone();
+        let socket_opts = vp_transport::current_socket_opts();
 
         // 启动隧道网络维护任务与 smoltcp 栈任务（联动退出：MasqueCore 释放后自动终止重连循环）
         tokio::spawn(async move {
@@ -256,7 +257,7 @@ impl MasqueCore {
             let queues_wire = queues_clone.clone();
 
             tokio::select! {
-                _ = tunnel_supervision_loop(cfg_clone, queues_wire) => {}
+                _ = tunnel_supervision_loop(cfg_clone, queues_wire, socket_opts) => {}
                 _ = stack_task_with_mtu(cmd_rx, queues_clone, local_v4, local_v6, stack_mtu) => {}
             }
             info!("masque 隧道栈任务正常退出 [{server}:{port}]");
@@ -267,11 +268,15 @@ impl MasqueCore {
 }
 
 /// 隧道监管重连循环
-async fn tunnel_supervision_loop(cfg: MasqueCfg, queues: Arc<SharedQueues>) {
+async fn tunnel_supervision_loop(
+    cfg: MasqueCfg,
+    queues: Arc<SharedQueues>,
+    socket_opts: Option<vp_transport::SocketOpts>,
+) {
     let mut backoff = Duration::from_millis(500);
     loop {
         info!("masque 正在连接网关 [{}:{}]...", cfg.server, cfg.port);
-        match connect_masque_tunnel(&cfg).await {
+        match connect_masque_tunnel(&cfg, socket_opts.as_ref()).await {
             Ok((conn, ep, hold_streams, quarter_stream_id)) => {
                 info!("✓ masque 网关握手成功 [{}:{}]", cfg.server, cfg.port);
                 backoff = Duration::from_millis(500);
@@ -450,6 +455,7 @@ struct H3HoldStreams {
 
 async fn connect_masque_tunnel(
     cfg: &MasqueCfg,
+    socket_opts: Option<&vp_transport::SocketOpts>,
 ) -> Result<(quinn::Connection, quinn::Endpoint, H3HoldStreams, u64)> {
     let sni = cfg.sni.as_deref().unwrap_or(DEFAULT_CONNECT_SNI);
     let connect_uri = cfg.uri.as_deref().unwrap_or(DEFAULT_CONNECT_URI);
@@ -457,36 +463,40 @@ async fn connect_masque_tunnel(
     // 1. 生成并加载客户端 mTLS 证书配置
     let quinn_client_cfg = build_quinn_client_config(cfg, sni)?;
 
-    // 支持域名解析与 IP 直接解析 (如 engage.cloudflareclient.com)
-    let target = match format!("{}:{}", cfg.server, cfg.port).parse::<SocketAddr>() {
-        Ok(addr) => addr,
-        Err(_) => tokio::net::lookup_host(format!("{}:{}", cfg.server, cfg.port))
-            .await
-            .map_err(|e| {
-                Error::Io(std::io::Error::other(format!(
-                    "DNS 解析失败 [{}:{}]: {e}",
-                    cfg.server, cfg.port
-                )))
-            })?
-            .next()
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "未能解析域名 [{}:{}] 的 IP 地址",
-                    cfg.server, cfg.port
-                ))
-            })?,
-    };
+    // 支持域名解析（含内置节点 DNS 与 ip-version）与 IP 直接解析 (如 engage.cloudflareclient.com)
+    let target = vp_transport::resolve_node_addrs_with_opts(&cfg.server, cfg.port, socket_opts)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "未能解析域名 [{}:{}] 的 IP 地址",
+                cfg.server, cfg.port
+            ))
+        })?;
 
     let bind_addr: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let tokio_sock = vp_transport::create_udp_socket(bind_addr).map_err(|e| {
-        Error::Io(std::io::Error::other(format!(
-            "创建 masque UDP 套接字失败: {e}"
-        )))
-    })?;
+    let tokio_sock = match socket_opts.cloned() {
+        Some(opts) => vp_transport::CURRENT_SOCKET_OPTS
+            .scope(Some(opts), async {
+                vp_transport::create_udp_socket(bind_addr)
+            })
+            .await
+            .map_err(|e| {
+                Error::Io(std::io::Error::other(format!(
+                    "创建 masque UDP 套接字失败: {e}"
+                )))
+            })?,
+        None => vp_transport::create_udp_socket(bind_addr).map_err(|e| {
+            Error::Io(std::io::Error::other(format!(
+                "创建 masque UDP 套接字失败: {e}"
+            )))
+        })?,
+    };
     let std_sock = tokio_sock.into_std().map_err(Error::Io)?;
     let mut ep = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),

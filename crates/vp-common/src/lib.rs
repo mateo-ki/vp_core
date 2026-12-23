@@ -4,12 +4,14 @@ pub mod addr;
 pub mod budget;
 pub mod bufpool;
 pub mod error;
+pub mod ip_version;
 pub mod stats;
 
 pub use addr::{DstAddr, Host};
 pub use budget::{BudgetPermit, Kind as ResourceKind};
 pub use bufpool::{UdpRecvBuf, get_buf, get_udp_buf, udp_pool_stats};
 pub use error::{Error, Result};
+pub use ip_version::IpVersion;
 pub use stats::{ConnBudget, ConnPermit, ResourceLimits, Stats, StatsSnapshot};
 
 /// 生成密码学随机字节

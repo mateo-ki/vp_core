@@ -169,17 +169,26 @@ pub async fn stack_task(
     local_v4: Ipv4Addr,
     local_v6: Option<Ipv6Addr>,
 ) {
-    stack_task_with_mtu(cmd_rx, q, local_v4, local_v6, MTU as usize).await;
+    stack_task_with_addrs(cmd_rx, q, Some(local_v4), local_v6, MTU as usize).await;
 }
 
 pub async fn stack_task_with_mtu(
-    mut cmd_rx: mpsc::Receiver<Cmd>,
+    cmd_rx: mpsc::Receiver<Cmd>,
     q: Arc<SharedQueues>,
     local_v4: Ipv4Addr,
     local_v6: Option<Ipv6Addr>,
     mtu: usize,
 ) {
-    let iface_v4 = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(local_v4.into(), 32));
+    stack_task_with_addrs(cmd_rx, q, Some(local_v4), local_v6, mtu).await;
+}
+
+pub async fn stack_task_with_addrs(
+    mut cmd_rx: mpsc::Receiver<Cmd>,
+    q: Arc<SharedQueues>,
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
+    mtu: usize,
+) {
     let mut config = IfaceConfig::new(smoltcp::wire::HardwareAddress::Ip);
     config.random_seed = vp_common::now_millis();
     let mut device = QueueDevice {
@@ -192,16 +201,20 @@ pub async fn stack_task_with_mtu(
         SmolInstant::from_millis(vp_common::now_millis() as i64),
     );
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(iface_v4);
+        if let Some(v4) = local_v4 {
+            let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(v4.into(), 32)));
+        }
         if let Some(v6) = local_v6 {
             let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6.into(), 128)));
         }
     });
     // 预设默认路由，确保首包即走 UDP（如远端 DNS）或 TCP 时路由表已就绪
-    iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1))
-        .ok();
+    if local_v4.is_some() {
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1))
+            .ok();
+    }
     if local_v6.is_some() {
         iface
             .routes_mut()
@@ -247,27 +260,17 @@ fn connect_session(
     sockets: &mut SocketSet<'_>,
     sessions: &mut HashMap<u64, Sess>,
     next_sess_id: &mut u64,
-    local_v4: Ipv4Addr,
+    local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
     dst: SocketAddr,
 ) -> Result<SessionPair> {
-    match dst.ip() {
-        IpAddr::V4(v4) => {
-            iface
-                .routes_mut()
-                .add_default_ipv4_route(Ipv4Address(v4.octets()))
-                .ok();
-        }
-        IpAddr::V6(v6) => {
-            iface
-                .routes_mut()
-                .add_default_ipv6_route(Ipv6Address(v6.octets()))
-                .ok();
-        }
-    }
-
     let local_ip: IpAddress = match dst.ip() {
-        IpAddr::V4(_) => local_v4.into(),
+        IpAddr::V4(_) => {
+            let Some(v4) = local_v4 else {
+                return Err(Error::Config("未配置 ip (IPv4) 隧道地址".into()));
+            };
+            v4.into()
+        }
         IpAddr::V6(_) => {
             let Some(v6) = local_v6 else {
                 return Err(Error::Config("未配置 ipv6 隧道地址".into()));
@@ -366,31 +369,40 @@ fn pump_sessions(
                                 warn!("smoltcp udp send_slice: {e:?}");
                             }
                         }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            sess.closed = true;
+                            break;
+                        }
                         _ => break,
                     }
                 }
                 // 栈 → 应用
-                loop {
-                    if !sock.can_recv() {
-                        break;
-                    }
-                    if sess.up_tx.capacity() == 0 {
-                        break;
-                    }
-                    let mut buf = [0u8; 64 * 1024];
-                    match sock.recv_slice(&mut buf) {
-                        Ok((n, meta)) => {
-                            let src = endpoint_to_std(meta.endpoint);
-                            let msg = UpMsg::Udp {
-                                src,
-                                data: Bytes::copy_from_slice(&buf[..n]),
-                            };
-                            if sess.up_tx.try_send(msg).is_err() {
-                                break;
-                            }
+                if !sess.closed {
+                    loop {
+                        if !sock.can_recv() {
+                            break;
                         }
-                        Err(_) => break,
+                        if sess.up_tx.capacity() == 0 {
+                            break;
+                        }
+                        let mut buf = [0u8; 64 * 1024];
+                        match sock.recv_slice(&mut buf) {
+                            Ok((n, meta)) => {
+                                let src = endpoint_to_std(meta.endpoint);
+                                let msg = UpMsg::Udp {
+                                    src,
+                                    data: Bytes::copy_from_slice(&buf[..n]),
+                                };
+                                if sess.up_tx.try_send(msg).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
+                }
+                if sess.closed {
+                    reaped.push(*id);
                 }
                 continue;
             }
@@ -503,6 +515,8 @@ pub struct IpStackPacketConn {
     local: SocketAddr,
     /// 会话目标是域名时解析出的固定 IP（隧道内栈只能走 IP，不能塞 Fake-IP）
     fixed_dst: Option<SocketAddr>,
+    allow_v4: bool,
+    allow_v6: bool,
 }
 
 impl IpStackPacketConn {
@@ -516,6 +530,8 @@ impl IpStackPacketConn {
             down_tx,
             local,
             fixed_dst: None,
+            allow_v4: true,
+            allow_v6: true,
         }
     }
 
@@ -524,14 +540,32 @@ impl IpStackPacketConn {
         self.fixed_dst = fixed;
         self
     }
+
+    /// 约束允许发送的地址族（避免单栈隧道下向未配置地址族发包被静默丢弃）
+    pub fn with_allowed_families(mut self, allow_v4: bool, allow_v6: bool) -> Self {
+        self.allow_v4 = allow_v4;
+        self.allow_v6 = allow_v6;
+        self
+    }
 }
 
 #[async_trait::async_trait]
 impl PacketConn for IpStackPacketConn {
     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+        let dst = crate::udp_target::ip_only_dst(self.fixed_dst, pkt);
+        if dst.is_ipv4() && !self.allow_v4 {
+            return Err(Error::Config(
+                "隧道未配置 IPv4 地址，无法发送 IPv4 UDP 数据报".into(),
+            ));
+        }
+        if dst.is_ipv6() && !self.allow_v6 {
+            return Err(Error::Config(
+                "隧道未配置 IPv6 地址，无法发送 IPv6 UDP 数据报".into(),
+            ));
+        }
         self.down_tx
             .send(DownMsg::Udp {
-                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
+                dst,
                 data: pkt.data.to_vec(),
             })
             .await
@@ -606,6 +640,10 @@ impl AsyncRead for IpStackTcpStream {
             }
             match this.up_rx.as_mut().poll_recv(cx) {
                 Poll::Ready(Some(UpMsg::Tcp(b))) => {
+                    if b.is_empty() {
+                        this.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
                     this.cur = Some(b);
                 }
                 Poll::Ready(Some(UpMsg::Udp { .. })) => continue,

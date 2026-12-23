@@ -902,6 +902,9 @@ pub struct ProxyCfg {
     /// 节点专属路由标记（优先于全局 routing-mark / fwmark）
     #[serde(alias = "routing-mark", alias = "fwmark", default)]
     pub routing_mark: Option<u32>,
+    /// 节点出站 IP 版本策略（dual / ipv4 / ipv6 / ipv4-prefer / ipv6-prefer）
+    #[serde(alias = "ip-version", default)]
+    pub ip_version: Option<vp_common::IpVersion>,
     #[serde(flatten)]
     pub kind: ProxyKind,
 }
@@ -1748,8 +1751,9 @@ pub struct WgCfg {
         deserialize_with = "de_opt_u16_lenient"
     )]
     pub persistent_keepalive: Option<u16>,
-    /// 本机隧道 IPv4 地址（点对点）
-    pub ip: String,
+    /// 本机隧道 IPv4 地址（点对点，可选；仅配置 ipv6 时可省略）
+    #[serde(default)]
+    pub ip: Option<String>,
     /// 本机隧道 IPv6 地址（可选）
     #[serde(default)]
     pub ipv6: Option<String>,
@@ -1759,13 +1763,69 @@ pub struct WgCfg {
     pub mtu: Option<u16>,
 }
 
+fn strip_cidr_and_brackets(raw: &str) -> &str {
+    raw.split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+}
+
 impl WgCfg {
     pub fn local_v4(&self) -> Option<std::net::Ipv4Addr> {
-        self.ip.parse().ok()
+        self.ip
+            .as_deref()
+            .map(strip_cidr_and_brackets)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok())
     }
 
     pub fn local_v6(&self) -> Option<std::net::Ipv6Addr> {
-        self.ipv6.as_deref().and_then(|s| s.parse().ok())
+        self.ipv6
+            .as_deref()
+            .map(strip_cidr_and_brackets)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok())
+    }
+
+    /// 校验并解析隧道本机 IPv4/IPv6 地址（允许仅配置 IPv4、仅配置 IPv6 或双栈）。
+    pub fn resolve_local_addrs(
+        &self,
+    ) -> vp_common::Result<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>)> {
+        let v4 = match self.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                let addr = strip_cidr_and_brackets(s)
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| {
+                        vp_common::Error::Config("wireguard ip 字段必须是合法 IPv4".into())
+                    })?;
+                Some(addr)
+            }
+            None => None,
+        };
+        let v6 = match self
+            .ipv6
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => {
+                let addr = strip_cidr_and_brackets(s)
+                    .parse::<std::net::Ipv6Addr>()
+                    .map_err(|_| {
+                        vp_common::Error::Config("wireguard ipv6 字段必须是合法 IPv6".into())
+                    })?;
+                Some(addr)
+            }
+            None => None,
+        };
+        if v4.is_none() && v6.is_none() {
+            return Err(vp_common::Error::Config(
+                "wireguard 必须至少配置一个合法的 ip 或 ipv6 隧道地址".into(),
+            ));
+        }
+        Ok((v4, v6))
     }
 }
 

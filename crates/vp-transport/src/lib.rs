@@ -626,6 +626,7 @@ pub use vp_dns::{
 pub struct SocketOpts {
     pub interface_name: Option<String>,
     pub routing_mark: Option<u32>,
+    pub ip_version: Option<vp_common::IpVersion>,
 }
 
 tokio::task_local! {
@@ -831,7 +832,7 @@ pub async fn dial_tcp_multi_with_opts(
         tune(&tcp);
         return Ok(tcp);
     }
-    let addrs = resolve_node_addrs(host, port).await?;
+    let addrs = resolve_node_addrs_with_opts(host, port, opts).await?;
     if addrs.len() == 1 {
         let tcp = tokio::time::timeout(budget, connect_tcp_stream_with_opts(addrs[0], opts))
             .await
@@ -851,46 +852,102 @@ pub async fn dial_tcp_multi_with_opts(
 /// TCP 拨号与 QUIC / UDP 类出站（hysteria / tuic / ss UDP）共用：只走系统解析的话，
 /// 开着 TUN + Fake-IP 时（本内核或别的客户端）拿到的是 198.18.x.x 这类假地址，绑定物理网卡后发出去就是黑洞。
 pub async fn resolve_node_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    resolve_node_addrs_with_opts(host, port, None).await
+}
+
+/// 带节点专属选项（含 `ip-version`）的节点地址解析。
+pub async fn resolve_node_addrs_with_opts(
+    host: &str,
+    port: u16,
+    opts: Option<&SocketOpts>,
+) -> Result<Vec<std::net::SocketAddr>> {
     use std::net::{IpAddr, SocketAddr};
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    use vp_common::IpVersion;
+
+    if let Ok(ip) = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
+
+    let scoped = current_socket_opts();
+    let ip_version = opts
+        .and_then(|o| o.ip_version)
+        .or_else(|| scoped.as_ref().and_then(|o| o.ip_version));
+
     let mut addrs: Vec<SocketAddr> = Vec::new();
     // 1) 优先内置纯 UDP DNS（default-nameserver + 内存缓存）：微秒级并发，绝不走 DoH TLS 握手
-    if let Some((resolver, ipv6)) = global_node_resolver() {
-        match resolver.resolve_node_domain(host, ipv6).await {
-            Ok(ips) if !ips.is_empty() => {
-                let mut seen = std::collections::HashSet::new();
-                for &ip in ips.iter() {
-                    let addr = SocketAddr::new(ip, port);
-                    if seen.insert(addr) {
-                        addrs.push(addr);
-                    }
-                }
-                if !addrs.is_empty() {
-                    return Ok(interleave_rfc8305(addrs));
+    if let Some((resolver, global_ipv6)) = global_node_resolver() {
+        match ip_version {
+            Some(IpVersion::Ipv4) => {
+                if let Ok(ips) = resolver.resolve_node_domain(host, false).await {
+                    addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::debug!("节点域名 {host} 内置 UDP DNS 未命中，回退系统解析: {e}");
+            Some(IpVersion::Ipv6) => {
+                if let Ok(ips) = resolver.resolve_node_domain(host, true).await {
+                    addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                }
             }
+            Some(IpVersion::Dual | IpVersion::Ipv4Prefer | IpVersion::Ipv6Prefer) => {
+                let (r4, r6) = tokio::join!(
+                    resolver.resolve_node_domain(host, false),
+                    resolver.resolve_node_domain(host, true)
+                );
+                if let Ok(ips) = r6 {
+                    addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                }
+                if let Ok(ips) = r4 {
+                    addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                }
+            }
+            None => match resolver.resolve_node_domain(host, global_ipv6).await {
+                Ok(ips) if !ips.is_empty() => {
+                    addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!("节点域名 {host} 内置 UDP DNS 未命中，回退系统解析: {e}");
+                }
+            },
+        }
+        if let Some(iv) = ip_version {
+            addrs = iv.filter_and_sort_addrs(addrs);
         }
     }
-    // 2) 仅在内置 DNS 未配置或未解析到有效地址时，回退至系统阻塞解析（避免并发线程池风暴）
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(it) => addrs.extend(it),
-        Err(e) if addrs.is_empty() => {
-            return Err(vp_common::Error::Dns(format!("解析 {host} 失败: {e}")));
+
+    // 2) 仅在内置 DNS 未配置或未解析到满足策略的地址时，回退至系统解析
+    if addrs.is_empty() {
+        match tokio::net::lookup_host((host, port)).await {
+            Ok(it) => addrs.extend(it),
+            Err(e) if addrs.is_empty() => {
+                return Err(vp_common::Error::Dns(format!("解析 {host} 失败: {e}")));
+            }
+            Err(_) => {}
         }
-        Err(_) => {}
+        if let Some(iv) = ip_version {
+            addrs = iv.filter_and_sort_addrs(addrs);
+        }
     }
+
     let mut seen = std::collections::HashSet::new();
     addrs.retain(|a| seen.insert(*a));
     if addrs.is_empty() {
-        return Err(vp_common::Error::Dns(format!("解析 {host} 未得到任何地址")));
+        return Err(match ip_version {
+            Some(iv) => vp_common::Error::Dns(format!(
+                "解析 {host} 未得到满足 ip-version={} 的地址",
+                iv.as_str()
+            )),
+            None => vp_common::Error::Dns(format!("解析 {host} 未得到任何地址")),
+        });
     }
-    Ok(interleave_rfc8305(addrs))
+    Ok(match ip_version {
+        Some(IpVersion::Dual) | None => interleave_rfc8305(addrs),
+        Some(_) => addrs,
+    })
 }
 
 /// Happy Eyeballs 式错峰间隔（RFC 8305 建议 250ms）
@@ -971,7 +1028,7 @@ pub async fn dial_addrs_multi_with_opts(
         std::net::SocketAddr,
         std::io::Result<tokio::net::TcpStream>,
     )> = tokio::task::JoinSet::new();
-    let opts_owned = opts.cloned();
+    let opts_owned = opts.cloned().or_else(current_socket_opts);
     for (idx, addr) in addrs.iter().enumerate() {
         let addr = *addr;
         let delay = STAGGER * (idx as u32).min(4);

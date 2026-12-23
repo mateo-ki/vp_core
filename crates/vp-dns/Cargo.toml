@@ -13,7 +13,6 @@ vp-config.workspace = true
 serde_yaml.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
-httparse.workspace = true
 tokio.workspace = true
 bytes.workspace = true
 rand.workspace = true

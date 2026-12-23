@@ -16,7 +16,7 @@ pub use stats::{ConnBudget, ConnPermit, ResourceLimits, Stats, StatsSnapshot};
 
 /// 生成密码学随机字节
 pub fn rand_bytes(buf: &mut [u8]) {
-    use rand::RngCore;
+    use rand::Rng;
     rand::rng().fill_bytes(buf);
 }
 

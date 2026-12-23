@@ -18,7 +18,7 @@ aes-gcm.workspace = true
 hkdf.workspace = true
 sha2.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

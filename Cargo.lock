@@ -809,15 +809,6 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b14e4ac78394e3ea04edbbc412099cf54f2f52ded51efb79c466a282729399d2"
-dependencies = [
- "arrayvec",
-]
-
-[[package]]
-name = "etherparse"
 version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeebdb565da33451794551a771bd0b4e6f416d3182adc3ed2837f614d6168f9a"
@@ -1041,18 +1032,6 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
-dependencies = [
- "cfg-if",
- "libc",
- "r-efi 5.3.0",
- "wasip2",
-]
-
-[[package]]
-name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
@@ -1060,7 +1039,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -1169,12 +1148,6 @@ dependencies = [
  "bytes",
  "itoa",
 ]
-
-[[package]]
-name = "httparse"
-version = "1.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hybrid-array"
@@ -1394,9 +1367,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e889a45c1ce3e97268ad2249951528563ec1d02a120fecbd4db690beac34f7fd"
 dependencies = [
  "ahash",
- "etherparse 0.20.3",
+ "etherparse",
  "log",
- "rand 0.10.3",
+ "rand",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -1525,16 +1498,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
 
 [[package]]
 name = "libloading"
@@ -2004,15 +1967,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
-name = "ppv-lite86"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
-dependencies = [
- "zerocopy",
-]
-
-[[package]]
 name = "primeorder"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2069,7 +2023,7 @@ dependencies = [
  "fastbloom",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.3",
+ "rand",
  "rand_pcg",
  "ring 0.17.14",
  "rustc-hash",
@@ -2108,25 +2062,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "5.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
-
-[[package]]
-name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
-name = "rand"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
-dependencies = [
- "rand_chacha",
- "rand_core 0.9.5",
-]
 
 [[package]]
 name = "rand"
@@ -2140,31 +2078,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_chacha"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.9.5",
-]
-
-[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
-dependencies = [
- "getrandom 0.3.4",
 ]
 
 [[package]]
@@ -3102,7 +3021,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "httparse",
  "rcgen",
  "regex",
  "serde",
@@ -3118,7 +3036,6 @@ dependencies = [
  "vp-dns",
  "vp-dsl",
  "vp-ir",
- "vp-plugin",
  "vp-protocol",
  "vp-router",
  "vp-rule",
@@ -3150,7 +3067,7 @@ dependencies = [
  "vp-ir",
  "vp-protocol",
  "vp-tun",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
  "x25519-dalek",
 ]
 
@@ -3159,7 +3076,7 @@ name = "vp-common"
 version = "1.7.18"
 dependencies = [
  "arc-swap",
- "rand 0.9.5",
+ "rand",
  "serde",
 ]
 
@@ -3193,7 +3110,7 @@ dependencies = [
  "tokio",
  "tracing",
  "vp-common",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3213,7 +3130,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "md-5",
- "rand 0.9.5",
+ "rand",
  "sha1",
  "sha2",
  "vp-common",
@@ -3224,9 +3141,8 @@ name = "vp-dns"
 version = "1.7.18"
 dependencies = [
  "bytes",
- "httparse",
  "libc",
- "rand 0.9.5",
+ "rand",
  "rcgen",
  "serde_yaml",
  "socket2",
@@ -3236,8 +3152,8 @@ dependencies = [
  "vp-common",
  "vp-config",
  "vp-rule",
- "webpki-roots 0.26.11",
- "windows-sys 0.59.0",
+ "webpki-roots 1.0.11",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3245,7 +3161,6 @@ name = "vp-dsl"
 version = "1.7.18"
 dependencies = [
  "serde",
- "serde_json",
  "vp-common",
  "vp-ir",
  "vp-rule",
@@ -3278,9 +3193,8 @@ dependencies = [
 name = "vp-plugin"
 version = "1.7.18"
 dependencies = [
- "libloading 0.8.9",
+ "libloading",
  "serde",
- "serde_json",
  "tokio",
  "tracing",
  "vp-common",
@@ -3312,7 +3226,6 @@ dependencies = [
  "hkdf",
  "hmac",
  "http",
- "httparse",
  "libc",
  "log",
  "md-5",
@@ -3320,7 +3233,7 @@ dependencies = [
  "poly1305",
  "quinn",
  "quinn-udp",
- "rand 0.9.5",
+ "rand",
  "rcgen",
  "regex",
  "ring 0.17.14",
@@ -3346,11 +3259,10 @@ dependencies = [
  "vp-crypto",
  "vp-dns",
  "vp-ir",
- "vp-plugin",
  "vp-router",
  "vp-rule",
  "vp-transport",
- "webpki-roots 0.26.11",
+ "webpki-roots 1.0.11",
  "x509-parser",
 ]
 
@@ -3382,8 +3294,7 @@ dependencies = [
  "serde",
  "serde_yaml",
  "tracing",
- "vp-common",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
@@ -3398,11 +3309,10 @@ dependencies = [
  "hkdf",
  "hmac",
  "http",
- "httparse",
  "libc",
  "ml-kem",
  "quinn",
- "rand 0.9.5",
+ "rand",
  "rcgen",
  "ring 0.17.14",
  "rustls",
@@ -3418,8 +3328,8 @@ dependencies = [
  "vp-common",
  "vp-core",
  "vp-dns",
- "webpki-roots 0.26.11",
- "windows-sys 0.59.0",
+ "webpki-roots 1.0.11",
+ "windows-sys 0.61.2",
  "x25519-dalek",
 ]
 
@@ -3429,7 +3339,7 @@ version = "1.7.18"
 dependencies = [
  "async-trait",
  "bytes",
- "etherparse 0.17.0",
+ "etherparse",
  "ipstack",
  "libc",
  "tokio",
@@ -3457,15 +3367,6 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
-
-[[package]]
-name = "wasip2"
-version = "1.0.4+wasi-0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
-dependencies = [
- "wit-bindgen",
-]
 
 [[package]]
 name = "wasm-bindgen"
@@ -3660,15 +3561,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -3748,17 +3640,11 @@ checksum = "e4316764300a7eb4aecf4770c81ae629ff1161b54905d48721a6832fd296ce5f"
 dependencies = [
  "blocking",
  "futures",
- "libloading 0.9.0",
+ "libloading",
  "log",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "wit-bindgen"
-version = "0.57.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "writeable"

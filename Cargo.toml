@@ -42,7 +42,6 @@ vp-transport = { path = "crates/vp-transport" }
 vp-crypto = { path = "crates/vp-crypto" }
 vp-protocol = { path = "crates/vp-protocol" }
 vp-tun = { path = "crates/vp-tun" }
-vp-plugin = { path = "crates/vp-plugin" }
 vp-plugin-sdk = { path = "crates/vp-plugin-sdk" }
 vp-app = { path = "crates/vp-app" }
 
@@ -76,7 +75,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ring = "0.17"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
-webpki-roots = "0.26"
+webpki-roots = "1"
 
 # 密码学（RustCrypto 家族，保持小体积）
 ml-kem = { version = "0.2", features = ["deterministic"] }
@@ -96,18 +95,17 @@ universal-hash = "0.5"
 blake3 = "1"
 blake2 = "0.10"
 base64 = "0.22"
-rand = "0.9"
+rand = "0.10"
 x25519-dalek = { version = "2.0.0-rc.3", default-features = false, features = ["static_secrets"] }
 
 # 网络
-httparse = "1"
 h2 = "0.4"
 quinn = "0.11"
 quinn-udp = "0.5"
 http = "1"
 tun = { version = "0.8", features = ["async"] }
 ipstack = "1.0"
-etherparse = "0.17"
+etherparse = "0.20"
 socket2 = "0.6"
 boringtun = { version = "0.6", default-features = false }
 smoltcp = { version = "0.11", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
@@ -121,7 +119,7 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 clap = { version = "4", features = ["derive", "std", "help", "usage", "error-context"] }
 
 # 插件宿主
-libloading = "0.8"
+libloading = "0.9"
 
 # 规则正则（可裁剪）
 regex = "1"
@@ -131,7 +129,7 @@ arc-swap = "1"
 
 # 平台
 libc = "0.2"
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_IpHelper",

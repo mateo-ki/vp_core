@@ -18,7 +18,6 @@ ring.workspace = true
 ml-kem.workspace = true
 x25519-dalek.workspace = true
 webpki-roots.workspace = true
-httparse.workspace = true
 h2.workspace = true
 quinn.workspace = true
 http.workspace = true

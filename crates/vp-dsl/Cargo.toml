@@ -11,4 +11,3 @@ vp-common.workspace = true
 vp-ir.workspace = true
 vp-rule.workspace = true
 serde.workspace = true
-serde_json.workspace = true

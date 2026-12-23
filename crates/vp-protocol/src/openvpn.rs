@@ -1208,7 +1208,7 @@ impl OvpnSession {
 }
 
 fn rand_fill(buf: &mut [u8]) {
-    use rand::RngCore;
+    use rand::Rng;
     rand::rng().fill_bytes(buf);
 }
 

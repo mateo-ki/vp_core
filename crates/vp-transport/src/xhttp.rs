@@ -66,7 +66,7 @@ fn split_path_query(path: &str) -> (String, String) {
 
 /// 生成 RFC 4122 v4 会话 ID（Xray 服务端以 UUID 标识会话）
 fn uuid_v4() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut b = [0u8; 16];
     rand::rng().fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;

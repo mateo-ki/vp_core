@@ -1,3 +1,16 @@
+# 🚀 VP_Core v1.7.17 发布说明 / Release Notes：DNS `respect-rules` / `#PROXY` 防泄露支持与 Debug 构建瘦身
+
+> **"支持 DNS `respect-rules`、`proxy-server-nameserver` 与 `#PROXY` 等出站路由片段，彻底解决规则模式下海外 DNS 回落国内 DoH 导致的泄露与超时；并显著削减 Debug 模式构建与测试产物体积。"**
+
+### 🔒 DNS 防泄露与路由增强（`vp-dns`, `vp-app`, `vp-config`, `vp-ir`, `vp-dsl`）
+- **新增 DNS `respect-rules` 与 `#detour`（如 `#PROXY`）出站拨号**：DoH / DoT / TCP DNS 连接在启用 `dns.respect-rules: true` 或配置 `#PROXY` 等出站后缀时通过路由器选路/指定出站建立连接，避免规则模式下境外 DoH 走物理网卡直连。
+- **独立 `proxy-server-nameserver` 与重入防护**：支持 `dns.proxy-server-nameserver` 解析代理节点自身域名，并在 `vp-dns` 内建 `IN_DNS_DIAL` 重入防护与实例/模式隔离长连接池；热重载或切换策略组节点时自动清理 DoH/DoT 连接池。
+
+### ⚙️ Debug 构建体积优化（`Cargo.toml`, `crates/vp-ffi`, `crates/vp-bin`）
+- `[profile.dev]` 默认改为 `debug = false` + `strip = "debuginfo"`（仍支持 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` 按需开启行号调试），并对第三方依赖启用 `opt-level = 1`；移除 `vp-ffi` 默认 `staticlib`/`rlib` 输出（iOS 仍通过 `--crate-type staticlib` 按需产出），合并 `vp-bin` 集成测试为单 harness，大幅降低 `.pdb` 与增量测试缓存占用。
+
+---
+
 # 🚀 VP_Core v1.7.16 发布说明 / Release Notes：修复 AnyTLS 入站 `IN-USER` 按用户分流与多用户认证
 
 > **"修复 AnyTLS 服务端入站绕过路由器与未接入 `UserManager` 导致的 `IN-USER` 规则失效缺陷（#11），补全 SHA-256 多用户映射、流量配额、限速与连接表追踪。"**

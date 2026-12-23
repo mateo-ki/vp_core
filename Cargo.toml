@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.7.16"
+version = "1.7.17"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -158,11 +158,16 @@ opt-level = 3
 [profile.bench]
 debug = false
 
-# debug 构建产物瘦身：MSVC 全量 PDB 曾把 target/debug 推到 23GB。
-# 行号表足够 panic 回溯定位；第三方依赖（占体积大头）干脆不带调试符号，
-# 仅本 workspace 代码保留行号表。
+# debug 构建产物瘦身：
+# 1. `debug = "line-tables-only"` 在 Windows MSVC 下仍会为每个 bin / 集成测试生成 ~100MB PDB，
+#    默认改为 `debug = false` + `strip = "debuginfo"`，大幅缩减 .pdb/.rlib 与增量图体积；
+#    如需断点调试或带行号回溯，可按需覆盖：`CARGO_PROFILE_DEV_DEBUG=line-tables-only`。
+# 2. 第三方依赖启用 `opt-level = 1`：缩短运行期耗时并显著压低未优化泛型代码生成的调试二进制膨胀。
 [profile.dev]
-debug = "line-tables-only"
+debug = false
+strip = "debuginfo"
 
 [profile.dev.package."*"]
 debug = false
+strip = "debuginfo"
+opt-level = 1

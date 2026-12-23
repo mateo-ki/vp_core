@@ -770,8 +770,17 @@ pub struct DnsConfig {
     pub nameserver: Vec<String>,
     #[serde(alias = "default-nameserver", alias = "default_nameserver", default)]
     pub default_nameserver: Vec<String>,
+    #[serde(
+        alias = "proxy-server-nameserver",
+        alias = "proxy_server_nameserver",
+        default,
+        deserialize_with = "null_to_default"
+    )]
+    pub proxy_server_nameserver: Vec<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub fallback: Vec<String>,
+    #[serde(alias = "respect-rules", alias = "respect_rules", default)]
+    pub respect_rules: bool,
     #[serde(alias = "fake-ip-range", alias = "fake_ip_range", default)]
     pub fake_ip_range: Option<String>,
     /// fake-ip 过滤名单：命中域名返回真实 IP 而非假 IP（`+.x` / `*.x` / 裸域名）

@@ -1516,12 +1516,14 @@ fn lower_dns(props: Vec<(String, DslValue)>) -> Result<DnsSpec, String> {
         listen,
         ipv6,
         default_nameserver,
+        proxy_server_nameserver: Vec::new(),
         nameserver,
         fallback,
         fallback_filter: None,
         nameserver_policy: HashMap::new(),
         hosts: HashMap::new(),
         fake_ip,
+        respect_rules: false,
     })
 }
 

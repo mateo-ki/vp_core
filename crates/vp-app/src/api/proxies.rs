@@ -105,6 +105,7 @@ pub(crate) async fn handle_proxy_put(
             let body: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or(json!({}));
             let target = body["name"].as_str().unwrap_or_default().to_string();
             if g.set_selected(&target) {
+                vp_dns::flush_conn_pool();
                 reply(stream, 204, "No Content", &json!({})).await;
             } else {
                 reply(

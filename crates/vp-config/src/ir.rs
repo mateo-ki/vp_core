@@ -347,8 +347,10 @@ impl From<VpIr> for Config {
             listen: ir.dns.listen,
             ipv6: Some(ir.dns.ipv6),
             default_nameserver: ir.dns.default_nameserver,
+            proxy_server_nameserver: ir.dns.proxy_server_nameserver,
             nameserver: ir.dns.nameserver,
             fallback: ir.dns.fallback,
+            respect_rules: ir.dns.respect_rules,
             fallback_filter: ir.dns.fallback_filter.map(|f| FallbackFilterConfig {
                 geoip: f.geoip,
                 geoip_code: f.geoip_code,
@@ -1232,12 +1234,14 @@ fn lower_dns_cfg(
         listen: dns.listen,
         ipv6,
         default_nameserver: dns.default_nameserver,
+        proxy_server_nameserver: dns.proxy_server_nameserver,
         nameserver: dns.nameserver,
         fallback: dns.fallback,
         fallback_filter,
         nameserver_policy,
         hosts: hosts_parsed,
         fake_ip,
+        respect_rules: dns.respect_rules,
     }
 }
 

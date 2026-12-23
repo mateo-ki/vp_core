@@ -666,6 +666,54 @@ pub struct Resolver {
     ech_cache: Mutex<HashMap<String, EchCacheEntry>>,
     /// 无 nameserver 配置时走系统解析
     pub use_system: bool,
+    /// `dns.respect-rules`：DNS 上游连接遵循路由器分流规则（而非直接绑物理网卡直连）
+    respect_rules: bool,
+    /// 路由器出站拨号器（由上层 vp-app 在 Router 构建完成后注入；(dialer_id, fn)）
+    dialer: Arc<std::sync::OnceLock<(u64, DnsDialFn)>>,
+}
+
+/// DNS 上游出站复用流（裸 TcpStream 或经 ProxyStream 隧道包装的异步字节流）。
+pub trait DnsTransportStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> DnsTransportStream
+    for T
+{
+}
+pub type BoxedDnsStream = Box<dyn DnsTransportStream>;
+
+/// DNS 出站拨号回调：用于 `dns.respect-rules: true` 或 `#detour`（如 `https://1.1.1.1/dns-query#PROXY`）
+/// 将 DoH / DoT / TCP DNS 连接经由路由器/指定出站（如 PROXY）拨出，防止海外 DNS 直连或泄露。
+pub type DnsDialFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxedDnsStream>> + Send>>;
+pub type DnsDialFn = Arc<dyn Fn(vp_common::DstAddr, Option<String>) -> DnsDialFuture + Send + Sync>;
+
+static NEXT_DIALER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+tokio::task_local! {
+    static IN_DNS_DIAL: bool;
+}
+
+fn in_dns_dial() -> bool {
+    IN_DNS_DIAL.try_with(|v| *v).unwrap_or(false)
+}
+
+#[derive(Clone)]
+struct QueryCtx {
+    bootstrap: Vec<SocketAddr>,
+    respect_rules: bool,
+    dialer: Option<(u64, DnsDialFn)>,
+}
+
+impl QueryCtx {
+    fn direct(bootstrap: &[SocketAddr]) -> Self {
+        Self {
+            bootstrap: bootstrap.to_vec(),
+            respect_rules: false,
+            dialer: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -680,6 +728,8 @@ struct ServerAddr {
     path: String,
     /// 跳过证书校验（URL 片段 #insecure）
     skip_verify: bool,
+    /// 显式出站分组/节点（URL 片段 #PROXY / #DIRECT 等）
+    detour: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -707,6 +757,8 @@ impl Resolver {
             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ech_cache: Mutex::new(std::collections::HashMap::new()),
             use_system,
+            respect_rules: false,
+            dialer: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -735,6 +787,8 @@ impl Resolver {
             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ech_cache: Mutex::new(std::collections::HashMap::new()),
             use_system,
+            respect_rules: false,
+            dialer: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -752,6 +806,28 @@ impl Resolver {
             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ech_cache: Mutex::new(std::collections::HashMap::new()),
             use_system: true,
+            respect_rules: false,
+            dialer: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// 配置 DNS 上游连接是否遵循路由规则（`dns.respect-rules`）。
+    pub fn with_respect_rules(mut self, enabled: bool) -> Self {
+        self.respect_rules = enabled;
+        self
+    }
+
+    /// 绑定路由器出站拨号器（用于 `respect-rules: true` 或 `#PROXY` 等 `#detour` 片段）。
+    pub fn set_dialer(&self, dialer: DnsDialFn) {
+        let id = NEXT_DIALER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.dialer.set((id, dialer));
+    }
+
+    fn query_ctx(&self) -> QueryCtx {
+        QueryCtx {
+            bootstrap: self.bootstrap_servers.clone(),
+            respect_rules: self.respect_rules,
+            dialer: self.dialer.get().cloned(),
         }
     }
 
@@ -823,13 +899,14 @@ impl Resolver {
         self.fake_ip.as_ref()
     }
 
-    /// 清空全部 DNS 与 ECH 缓存（含 nameserver-policy 子解析器缓存）
+    /// 清空全部 DNS 与 ECH 缓存（含 nameserver-policy 子解析器缓存与 DoH/DoT 长连接池）
     pub fn flush_cache(&self) {
         self.cache.lock().unwrap().map.clear();
         self.ech_cache.lock().unwrap().clear();
         for p in &self.policies {
             p.resolver.flush_cache();
         }
+        flush_conn_pool();
     }
 
     /// 查询静态 hosts 表（支持精确匹配与 `+.` / `*.` 通配）
@@ -920,6 +997,28 @@ impl Resolver {
     }
 
     async fn resolve_inner(&self, domain: &str, ipv6: bool, tun: bool) -> Result<Arc<Vec<IpAddr>>> {
+        self.resolve_inner_with_ctx(domain, ipv6, tun, None).await
+    }
+
+    async fn resolve_inner_with_ctx(
+        &self,
+        domain: &str,
+        ipv6: bool,
+        tun: bool,
+        parent_ctx: Option<&QueryCtx>,
+    ) -> Result<Arc<Vec<IpAddr>>> {
+        let ctx = match parent_ctx {
+            Some(p) => QueryCtx {
+                bootstrap: if self.bootstrap_servers.is_empty() {
+                    p.bootstrap.clone()
+                } else {
+                    self.bootstrap_servers.clone()
+                },
+                respect_rules: self.respect_rules || p.respect_rules,
+                dialer: self.dialer.get().cloned().or_else(|| p.dialer.clone()),
+            },
+            None => self.query_ctx(),
+        };
         if let Some(ips) = self.lookup_hosts(domain, ipv6) {
             return Ok(ips);
         }
@@ -959,7 +1058,13 @@ impl Resolver {
         // 1. Policy 路由检查：nameserver-policy 优先专有分流
         for rule in &self.policies {
             if rule.trie.is_match(domain) || rule.geosite.iter().any(|s| s.matches(domain)) {
-                if let Ok(ips) = Box::pin(rule.resolver.resolve_inner(domain, ipv6, tun)).await {
+                if let Ok(ips) =
+                    Box::pin(
+                        rule.resolver
+                            .resolve_inner_with_ctx(domain, ipv6, tun, Some(&ctx)),
+                    )
+                    .await
+                {
                     if !ips.is_empty() {
                         self.cache_store(key, ips.clone(), MIN_TTL);
                         return Ok(ips);
@@ -976,10 +1081,7 @@ impl Resolver {
             if (ff.domain.is_match(domain) || ff.geosite.iter().any(|s| s.matches(domain)))
                 && !self.fallbacks.is_empty()
             {
-                if let Ok(r) =
-                    Self::query_servers(&self.fallbacks, domain, qtype, &self.bootstrap_servers)
-                        .await
-                {
+                if let Ok(r) = Self::query_servers(&self.fallbacks, domain, qtype, &ctx).await {
                     if !r.ips.is_empty() && !r.nxdomain {
                         let ips = Arc::new(r.ips);
                         self.cache_store(key, ips.clone(), r.min_ttl);
@@ -999,7 +1101,7 @@ impl Resolver {
                 nxdomain: false,
             })
         } else {
-            Self::query_servers(&self.servers, domain, qtype, &self.bootstrap_servers).await
+            Self::query_servers(&self.servers, domain, qtype, &ctx).await
         };
 
         let mut res_ttl = MIN_TTL;
@@ -1007,7 +1109,7 @@ impl Resolver {
             Ok(r) if r.nxdomain && r.ips.is_empty() => {
                 // 权威 NXDOMAIN：先给 fallback 一次机会，仍不存在则写入负缓存快速失败
                 let fb = if !self.fallbacks.is_empty() {
-                    Self::query_servers(&self.fallbacks, domain, qtype, &self.bootstrap_servers)
+                    Self::query_servers(&self.fallbacks, domain, qtype, &ctx)
                         .await
                         .ok()
                         .filter(|fr| !fr.ips.is_empty() && !fr.nxdomain)
@@ -1056,14 +1158,7 @@ impl Resolver {
                     tracing::info!(
                         "域名 {domain} 命中 fallback-filter 污染过滤，切换至 fallback 上游"
                     );
-                    match Self::query_servers(
-                        &self.fallbacks,
-                        domain,
-                        qtype,
-                        &self.bootstrap_servers,
-                    )
-                    .await
-                    {
+                    match Self::query_servers(&self.fallbacks, domain, qtype, &ctx).await {
                         Ok(f) if !f.ips.is_empty() && !f.nxdomain => {
                             res_ttl = f.min_ttl;
                             Arc::new(f.ips)
@@ -1076,14 +1171,7 @@ impl Resolver {
             }
             Err(e) => {
                 if !self.fallbacks.is_empty() {
-                    match Self::query_servers(
-                        &self.fallbacks,
-                        domain,
-                        qtype,
-                        &self.bootstrap_servers,
-                    )
-                    .await
-                    {
+                    match Self::query_servers(&self.fallbacks, domain, qtype, &ctx).await {
                         Ok(f) if !f.ips.is_empty() && !f.nxdomain => {
                             res_ttl = f.min_ttl;
                             Arc::new(f.ips)
@@ -1153,9 +1241,12 @@ impl Resolver {
                     proto: Proto::Udp,
                     path: String::new(),
                     skip_verify: false,
+                    detour: None,
                 })
                 .collect();
-            if let Ok(r) = Self::query_servers(&udp_servers, domain, qtype, &[]).await {
+            if let Ok(r) =
+                Self::query_servers(&udp_servers, domain, qtype, &QueryCtx::direct(&[])).await
+            {
                 if !r.ips.is_empty() {
                     let ips = Arc::new(r.ips);
                     self.cache_store(key, ips.clone(), r.min_ttl);
@@ -1218,7 +1309,7 @@ impl Resolver {
         let key_for_remove = key.clone();
         let servers = self.servers.clone();
         let fallbacks = self.fallbacks.clone();
-        let bootstrap = self.bootstrap_servers.clone();
+        let ctx = self.query_ctx();
         let cache = self.cache.clone();
         let refreshing = self.refreshing.clone();
         // 全部捕获为 'static 克隆，不持有 &self；查询走关联函数
@@ -1226,14 +1317,14 @@ impl Resolver {
             let qtype = if ipv6 { QType::Aaaa } else { QType::A };
             let mut resolved: Option<(Vec<IpAddr>, u32)> = None;
             if !servers.is_empty() {
-                if let Ok(r) = Self::query_servers(&servers, &domain, qtype, &bootstrap).await {
+                if let Ok(r) = Self::query_servers(&servers, &domain, qtype, &ctx).await {
                     if !r.ips.is_empty() && !r.nxdomain {
                         resolved = Some((r.ips, r.min_ttl));
                     }
                 }
             }
             if resolved.is_none() && !fallbacks.is_empty() {
-                if let Ok(r) = Self::query_servers(&fallbacks, &domain, qtype, &bootstrap).await {
+                if let Ok(r) = Self::query_servers(&fallbacks, &domain, qtype, &ctx).await {
                     if !r.ips.is_empty() && !r.nxdomain {
                         resolved = Some((r.ips, r.min_ttl));
                     }
@@ -1282,12 +1373,11 @@ impl Resolver {
             &self.servers
         };
         let mut found: Option<Arc<Vec<u8>>> = None;
+        let ctx = self.query_ctx();
         for server in servers {
             let mut current = key.clone();
             for _ in 0..4 {
-                let Ok(msg) =
-                    query_server_raw(server, &current, QType::Https, &self.bootstrap_servers).await
-                else {
+                let Ok(msg) = query_server_raw(server, &current, QType::Https, &ctx).await else {
                     break;
                 };
                 if msg.rcode != 0 {
@@ -1323,13 +1413,13 @@ impl Resolver {
         servers: &[ServerAddr],
         domain: &str,
         qtype: QType,
-        bootstrap: &[SocketAddr],
+        ctx: &QueryCtx,
     ) -> Result<Resolved> {
         if servers.is_empty() {
             return Err(Error::Dns("无可用 DNS 服务器".into()));
         }
         if servers.len() == 1 {
-            return match query_server(&servers[0], domain, qtype, bootstrap).await {
+            return match query_server(&servers[0], domain, qtype, ctx).await {
                 Ok(r) if !r.ips.is_empty() || r.nxdomain => Ok(r),
                 Ok(_) => Err(Error::DnsCode(0)),
                 Err(e) => Err(e),
@@ -1338,12 +1428,11 @@ impl Resolver {
 
         // 并发查询全部上游，取各上游答案的并集（保持配置顺序去重）。
         let mut set = tokio::task::JoinSet::new();
-        let bs_arc = Arc::new(bootstrap.to_vec());
         for (idx, server) in servers.iter().enumerate() {
             let server = server.clone();
             let domain = domain.to_string();
-            let bs = bs_arc.clone();
-            set.spawn(async move { (idx, query_server(&server, &domain, qtype, &bs).await) });
+            let ctx = ctx.clone();
+            set.spawn(async move { (idx, query_server(&server, &domain, qtype, &ctx).await) });
         }
 
         let mut merged: Vec<(usize, Resolved)> = Vec::new();
@@ -1401,10 +1490,25 @@ impl Resolver {
 }
 
 fn parse_server(s: &str) -> Option<ServerAddr> {
-    // #insecure 片段：跳过证书校验
-    let (s, skip_verify) = match s.strip_suffix("#insecure") {
-        Some(base) => (base, true),
-        None => (s, false),
+    // 片段参数：支持 `#insecure`、`#PROXY`（或组合 `#PROXY#insecure` / `#PROXY&insecure`）
+    let mut skip_verify = false;
+    let mut detour: Option<String> = None;
+    let s = match s.split_once('#') {
+        Some((base, frag)) => {
+            for tok in frag
+                .split(['#', '&', ','])
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                if tok.eq_ignore_ascii_case("insecure") {
+                    skip_verify = true;
+                } else {
+                    detour = Some(tok.to_string());
+                }
+            }
+            base
+        }
+        None => s,
     };
     let (proto_str, rest) = match s.split_once("://") {
         Some((p, h)) => (p, h),
@@ -1417,13 +1521,18 @@ fn parse_server(s: &str) -> Option<ServerAddr> {
             None => (rest, "/dns-query".to_string()),
         };
         let (host, port) = split_host_port(hostport, 443)?;
+        let addr = host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, port));
         return Some(ServerAddr {
             host,
-            addr: None,
+            addr,
             port,
             proto: Proto::Doh,
             path,
             skip_verify,
+            detour,
         });
     }
     let (host, port) = split_host_port(rest, if proto_str == "tls" { 853 } else { 53 })?;
@@ -1436,6 +1545,7 @@ fn parse_server(s: &str) -> Option<ServerAddr> {
             proto: Proto::Tls,
             path: String::new(),
             skip_verify,
+            detour,
         });
     }
     let ip: IpAddr = host.parse().ok()?;
@@ -1451,6 +1561,7 @@ fn parse_server(s: &str) -> Option<ServerAddr> {
         proto,
         path: String::new(),
         skip_verify,
+        detour,
     })
 }
 
@@ -1631,12 +1742,12 @@ async fn query_server(
     server: &ServerAddr,
     domain: &str,
     qtype: QType,
-    bootstrap: &[SocketAddr],
+    ctx: &QueryCtx,
 ) -> Result<Resolved> {
     let mut current_domain = domain.to_string();
     let mut hops = 0;
     loop {
-        let msg = query_server_raw(server, &current_domain, qtype, bootstrap).await?;
+        let msg = query_server_raw(server, &current_domain, qtype, ctx).await?;
         if msg.rcode == 3 {
             // 权威 NXDOMAIN：域名确认不存在，供上层负缓存
             return Ok(Resolved {
@@ -1688,19 +1799,13 @@ async fn query_server_raw(
     server: &ServerAddr,
     current_domain: &str,
     qtype: QType,
-    bootstrap: &[SocketAddr],
+    ctx: &QueryCtx,
 ) -> Result<wire::Message> {
     match server.proto {
         Proto::Udp => query_udp(server.addr.expect("udp 必为 IP"), current_domain, qtype).await,
-        Proto::Tcp => query_tcp(server.addr.expect("tcp 必为 IP"), current_domain, qtype).await,
-        Proto::Tls => {
-            let addr = match server.addr {
-                Some(a) => a,
-                None => resolve_bootstrap(&server.host, server.port, bootstrap).await?,
-            };
-            query_tls(addr, &server.host, current_domain, qtype).await
-        }
-        Proto::Doh => with_timeout(query_doh(server, current_domain, qtype, bootstrap)).await,
+        Proto::Tcp => query_tcp(server, current_domain, qtype, ctx).await,
+        Proto::Tls => query_tls(server, current_domain, qtype, ctx).await,
+        Proto::Doh => with_timeout(query_doh(server, current_domain, qtype, ctx)).await,
     }
 }
 
@@ -1741,10 +1846,68 @@ async fn query_udp(addr: SocketAddr, domain: &str, qtype: QType) -> Result<wire:
     wire::parse_response(&buf[..n]).ok_or(Error::Proto("DNS 响应解析失败"))
 }
 
-async fn query_tcp(addr: SocketAddr, domain: &str, qtype: QType) -> Result<wire::Message> {
+/// 根据 `respect-rules` 与 `#detour` 决定直连物理网卡还是经由路由器出站拨号。
+/// 返回 `(底层字节流, ServerName 回退 IP)`；显式 `#detour` 的域名上游交由远端出站解析。
+async fn dial_dns_tcp(server: &ServerAddr, ctx: &QueryCtx) -> Result<(BoxedDnsStream, IpAddr)> {
+    let use_dialer =
+        !in_dns_dial() && ctx.dialer.is_some() && (server.detour.is_some() || ctx.respect_rules);
+    if use_dialer {
+        if let Some((_, ref dial)) = ctx.dialer {
+            if server.detour.is_some()
+                && server.addr.is_none()
+                && server.host.parse::<IpAddr>().is_err()
+            {
+                let dst = vp_common::DstAddr::new(server.host.clone(), server.port);
+                let stream =
+                    with_timeout(IN_DNS_DIAL.scope(true, dial(dst, server.detour.clone()))).await?;
+                return Ok((stream, IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+            }
+            let addr = match server.addr {
+                Some(a) => a,
+                None => resolve_bootstrap(&server.host, server.port, &ctx.bootstrap).await?,
+            };
+            let dst = vp_common::DstAddr::ip(addr.ip(), server.port);
+            let stream =
+                with_timeout(IN_DNS_DIAL.scope(true, dial(dst, server.detour.clone()))).await?;
+            return Ok((stream, addr.ip()));
+        }
+    }
+    let addr = match server.addr {
+        Some(a) => a,
+        None => resolve_bootstrap(&server.host, server.port, &ctx.bootstrap).await?,
+    };
+    let tcp = with_timeout(connect_tcp_bound(addr)).await?;
+    Ok((Box::new(tcp) as BoxedDnsStream, addr.ip()))
+}
+
+fn pool_dial_tag(server: &ServerAddr, ctx: &QueryCtx) -> String {
+    if !in_dns_dial() && (server.detour.is_some() || ctx.respect_rules) {
+        if let Some((dialer_id, _)) = &ctx.dialer {
+            return match &server.detour {
+                Some(d) => format!("d{dialer_id}:{d}"),
+                None => format!("r{dialer_id}"),
+            };
+        }
+    }
+    "direct".to_string()
+}
+
+/// 清空 DoH/DoT 长连接池（如热重载或策略组手动切节点后调用，避免复用旧节点的代理隧道）
+pub fn flush_conn_pool() {
+    if let Some(m) = CONN_POOL.get() {
+        m.lock().unwrap().clear();
+    }
+}
+
+async fn query_tcp(
+    server: &ServerAddr,
+    domain: &str,
+    qtype: QType,
+    ctx: &QueryCtx,
+) -> Result<wire::Message> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // 跨平台统一走出站网卡绑定拨号，杜绝 Linux/macOS 透明代理及 TUN auto-route 下发生 DNS 查询回环
-    let mut stream = with_timeout(connect_tcp_bound(addr)).await?;
+    // 跨平台统一走出站网卡绑定拨号或路由器拨号，杜绝回环及直连泄露
+    let (mut stream, _) = dial_dns_tcp(server, ctx).await?;
     let id = query_id();
     let q = wire::build_query(id, domain, qtype);
     let mut framed = Vec::with_capacity(q.len() + 2);
@@ -1760,7 +1923,7 @@ async fn query_tcp(addr: SocketAddr, domain: &str, qtype: QType) -> Result<wire:
 }
 
 /// DoH/DoT 共用 TLS 流类型
-type DnsTlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+type DnsTlsStream = tokio_rustls::client::TlsStream<BoxedDnsStream>;
 
 // ---------------------------------------------------------------------------
 // DoH/DoT 长连接池：按 endpoint 复用 TLS 会话，消除每查询一次完整 TCP+TLS 握手
@@ -1802,12 +1965,13 @@ fn pool_put(key: &str, stream: DnsTlsStream) {
 /// DoT（RFC 7858）：TLS 上的 DNS，2 字节长度前缀帧。
 /// 长连接池复用：消除每查询一次完整 TCP+TLS 握手的延迟与 CPU 开销。
 async fn query_tls(
-    addr: SocketAddr,
-    sni_host: &str,
+    server: &ServerAddr,
     domain: &str,
     qtype: QType,
+    ctx: &QueryCtx,
 ) -> Result<wire::Message> {
-    let key = format!("dot|{sni_host}|{addr}");
+    let dial_tag = pool_dial_tag(server, ctx);
+    let key = format!("dot|{dial_tag}|{}|{}", server.host, server.port);
     // 复用空闲长连接；若服务端已静默回收（写入/读取失败）则落回新拨重试
     if let Some(mut tls) = pool_take(&key) {
         match dot_query_on(&mut tls, domain, qtype).await {
@@ -1818,18 +1982,17 @@ async fn query_tls(
             Err(_) => drop(tls),
         }
     }
-    let mut tls = dial_dot(addr, sni_host).await?;
+    let mut tls = dial_dot(server, ctx).await?;
     let msg = dot_query_on(&mut tls, domain, qtype).await?;
     pool_put(&key, tls);
     Ok(msg)
 }
 
-async fn dial_dot(addr: SocketAddr, sni_host: &str) -> Result<DnsTlsStream> {
-    let connector = webpki_connector(false);
-    let sni = server_name(sni_host, addr.ip())?;
-    // DoT 上游必须走绑卡拨号：裸 connect 在 auto-route 下会流回 TUN 自己（回环）
-    let tcp = with_timeout(connect_tcp_bound(addr)).await?;
-    with_timeout(connector.connect(sni, tcp)).await
+async fn dial_dot(server: &ServerAddr, ctx: &QueryCtx) -> Result<DnsTlsStream> {
+    let connector = webpki_connector(server.skip_verify);
+    let (stream, fallback_ip) = dial_dns_tcp(server, ctx).await?;
+    let sni = server_name(&server.host, fallback_ip)?;
+    with_timeout(connector.connect(sni, stream)).await
 }
 
 /// 在已建立的 DoT 长连接上执行单次查询（长度前缀帧，逐帧精确消费，天然可复用）
@@ -1955,19 +2118,15 @@ async fn query_doh(
     server: &ServerAddr,
     domain: &str,
     qtype: QType,
-    bootstrap: &[SocketAddr],
+    ctx: &QueryCtx,
 ) -> Result<wire::Message> {
-    // 1) 解析 DoH 服务器自身（优先使用 bootstrap-nameserver，避免系统 DNS 劫持死锁）
-    let addr: SocketAddr = match server.addr {
-        Some(a) => a,
-        None => resolve_bootstrap(&server.host, server.port, bootstrap).await?,
-    };
+    let dial_tag = pool_dial_tag(server, ctx);
     let key = format!(
-        "doh|{}|{}|{}|{}",
+        "doh|{dial_tag}|{}|{}|{}|{}",
         server.host, server.port, server.skip_verify, server.path
     );
 
-    // 2) 复用空闲长连接；服务端可能已静默回收（keep-alive 超时），失败则新拨重试一次
+    // 复用空闲长连接；服务端可能已静默回收（keep-alive 超时），失败则新拨重试一次
     if let Some(mut tls) = pool_take(&key) {
         match doh_query_on(&mut tls, server, domain, qtype).await {
             Ok((msg, reusable)) => {
@@ -1979,7 +2138,7 @@ async fn query_doh(
             Err(_) => drop(tls), // 复用连接失效：落回新拨
         }
     }
-    let mut tls = dial_doh(server, addr).await?;
+    let mut tls = dial_doh(server, ctx).await?;
     let (msg, reusable) = doh_query_on(&mut tls, server, domain, qtype).await?;
     if reusable {
         pool_put(&key, tls);
@@ -1987,12 +2146,12 @@ async fn query_doh(
     Ok(msg)
 }
 
-/// 拨号并完成 TLS 握手（DoH 上游同样必须走绑卡拨号：裸 connect 在 auto-route 下回环进 TUN）
-async fn dial_doh(server: &ServerAddr, addr: SocketAddr) -> Result<DnsTlsStream> {
+/// 拨号并完成 TLS 握手（支持 respect-rules / #detour 经代理拨号或绑卡直连）
+async fn dial_doh(server: &ServerAddr, ctx: &QueryCtx) -> Result<DnsTlsStream> {
     let connector = webpki_connector(server.skip_verify);
-    let sni = server_name(&server.host, addr.ip())?;
-    let tcp = with_timeout(connect_tcp_bound(addr)).await?;
-    with_timeout(connector.connect(sni, tcp)).await
+    let (stream, fallback_ip) = dial_dns_tcp(server, ctx).await?;
+    let sni = server_name(&server.host, fallback_ip)?;
+    with_timeout(connector.connect(sni, stream)).await
 }
 
 /// 在已建立的 DoH 连接上执行单次 HTTP/1.1 查询。
@@ -2542,5 +2701,149 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ips[0].to_string(), "1.1.1.1");
+    }
+
+    #[test]
+    fn parse_server_detour_and_insecure() {
+        let s1 = parse_server("https://1.1.1.1/dns-query#PROXY").unwrap();
+        assert_eq!(s1.detour.as_deref(), Some("PROXY"));
+        assert!(!s1.skip_verify);
+        assert_eq!(s1.addr.map(|a| a.to_string()), Some("1.1.1.1:443".into()));
+
+        let s2 = parse_server("https://dns.google/dns-query#PROXY#insecure").unwrap();
+        assert_eq!(s2.detour.as_deref(), Some("PROXY"));
+        assert!(s2.skip_verify);
+        assert!(s2.addr.is_none());
+
+        let s3 = parse_server("tls://1.1.1.1:853#insecure&CustomGroup").unwrap();
+        assert_eq!(s3.detour.as_deref(), Some("CustomGroup"));
+        assert!(s3.skip_verify);
+        assert_eq!(s3.proto, Proto::Tls);
+    }
+
+    #[tokio::test]
+    async fn doh_respect_rules_and_detour_routes_via_dialer_without_reentry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["dns.example.test".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = Arc::new(TlsAcceptor::from(Arc::new(config)));
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let calls_ref = calls.clone();
+
+        // Mock policy sub-resolver + primary resolver sharing parent dialer
+        let mut policy_map = std::collections::HashMap::new();
+        policy_map.insert(
+            "*.proxied.example".into(),
+            serde_yaml::Value::String("https://dns.example.test/dns-query#PROXY#insecure".into()),
+        );
+        let policies = compile_nameserver_policy(&policy_map, None);
+        let resolver = Arc::new(
+            Resolver::build(
+                vec!["https://1.1.1.1/dns-query#insecure".into()],
+                Vec::new(),
+                policies,
+                None,
+            )
+            .with_respect_rules(true),
+        );
+
+        let resolver_weak = Arc::downgrade(&resolver);
+        let dialer: DnsDialFn = Arc::new(move |dst, detour| {
+            let calls = calls_ref.clone();
+            let acceptor = acceptor.clone();
+            let resolver_weak = resolver_weak.clone();
+            Box::pin(async move {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((dst.to_string(), detour.clone()));
+                // Verify nested `in_dns_dial()` reentrancy guard: calling resolve inside dialer
+                // uses IN_DNS_DIAL=true so it never infinitely recurses into dialer again.
+                assert!(in_dns_dial());
+                if let Some(r) = resolver_weak.upgrade() {
+                    let _ = r.lookup_hosts("localhost", false);
+                }
+                let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(server_end).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    loop {
+                        match tls.read(&mut b).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        buf.push(b[0]);
+                        if buf.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let clen: usize = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim() == "content-length")
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut query = vec![0u8; clen];
+                    if tls.read_exact(&mut query).await.is_err() {
+                        return;
+                    }
+                    let mut resp_msg = Vec::new();
+                    resp_msg.extend_from_slice(&query[..2]);
+                    resp_msg.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                    resp_msg.extend_from_slice(&query[12..]);
+                    resp_msg.extend_from_slice(&[
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 8, 8, 4, 4,
+                    ]);
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_msg.len()
+                    );
+                    let _ = tls.write_all(http.as_bytes()).await;
+                    let _ = tls.write_all(&resp_msg).await;
+                    let _ = tls.flush().await;
+                });
+                Ok(Box::new(client_end) as BoxedDnsStream)
+            })
+        });
+        resolver.set_dialer(dialer);
+
+        // 1) Primary DoH via respect-rules=true -> dialer gets 1.1.1.1:443 with detour=None
+        let ips1 = resolver
+            .resolve_domain("leak-test.example", false)
+            .await
+            .unwrap();
+        assert_eq!(ips1.as_slice(), &[IpAddr::from([8, 8, 4, 4])]);
+
+        // 2) Policy sub-resolver inherits parent's dialer and respects `#PROXY` detour for domain DoH
+        let ips2 = resolver
+            .resolve_domain("sub.proxied.example", false)
+            .await
+            .unwrap();
+        assert_eq!(ips2.as_slice(), &[IpAddr::from([8, 8, 4, 4])]);
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("1.1.1.1:443".to_string(), None),
+                (
+                    "dns.example.test:443".to_string(),
+                    Some("PROXY".to_string())
+                ),
+            ]
+        );
     }
 }

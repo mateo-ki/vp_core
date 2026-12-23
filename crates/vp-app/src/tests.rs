@@ -2257,3 +2257,129 @@ route {{
     let _ = std::fs::remove_file(&cert_path);
     let _ = std::fs::remove_file(&key_path);
 }
+
+#[tokio::test]
+async fn dns_respect_rules_routes_tcp_dns_through_proxy_outbound() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. 本地 TCP DNS 服务端（2 字节长度前缀 + DNS 报文，返回 66.77.88.99）
+    let dns_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_port = dns_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = dns_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                if s.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let qlen = u16::from_be_bytes(len_buf) as usize;
+                let mut query = vec![0u8; qlen];
+                if s.read_exact(&mut query).await.is_err() || query.len() < 12 {
+                    return;
+                }
+                let mut resp_msg = Vec::new();
+                resp_msg.extend_from_slice(&query[..2]);
+                resp_msg.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                resp_msg.extend_from_slice(&query[12..]);
+                resp_msg.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 66, 77, 88, 99,
+                ]);
+                let _ = s.write_all(&(resp_msg.len() as u16).to_be_bytes()).await;
+                let _ = s.write_all(&resp_msg).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    // 2. Mock SOCKS5 出站代理：记录经代理拨出的目标，并把不可达占位 IP 198.19.10.10 转发到本地 DNS
+    let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let proxied_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_ref = proxied_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = socks_listener.accept().await else {
+                break;
+            };
+            let hits = hits_ref.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                if client.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if client.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                let _ = client.write_all(&[0x05, 0x00]).await;
+                let mut req = [0u8; 4];
+                if client.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                if req[3] == 0x01 {
+                    let mut ip_port = [0u8; 6];
+                    if client.read_exact(&mut ip_port).await.is_err() {
+                        return;
+                    }
+                    let port = u16::from_be_bytes([ip_port[4], ip_port[5]]);
+                    let target_ip =
+                        std::net::Ipv4Addr::new(ip_port[0], ip_port[1], ip_port[2], ip_port[3]);
+                    if target_ip == std::net::Ipv4Addr::new(198, 19, 10, 10) && port == dns_port {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Ok(mut upstream) =
+                            tokio::net::TcpStream::connect(("127.0.0.1", dns_port)).await
+                        {
+                            let _ = client
+                                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 3. 启用 respect-rules: true 且规则为 MATCH,PROXY（无任何直连规则命中 198.19.10.10）
+    let cfg = format!(
+        "proxies:
+  - name: mock-socks
+    type: socks5
+    server: 127.0.0.1
+    port: {socks_port}
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [mock-socks]
+dns:
+  enable: true
+  respect-rules: true
+  nameserver:
+    - tcp://198.19.10.10:{dns_port}
+rules:
+  - MATCH,PROXY
+"
+    );
+    let temp_dir =
+        std::env::temp_dir().join(format!("vp_test_respect_rules_{}", vp_common::now_millis()));
+    let _ = tokio::fs::create_dir_all(&temp_dir).await;
+    let app = App::start(&cfg, Format::Yaml, &temp_dir, false)
+        .await
+        .expect("respect-rules 配置应成功构建");
+
+    let ips = app
+        .dns
+        .resolve_domain("browserleaks-test.example", false)
+        .await
+        .expect("TCP DNS 应通过 mock-socks 出站完成解析");
+    assert_eq!(ips.as_slice(), &[std::net::IpAddr::from([66, 77, 88, 99])]);
+    assert!(
+        proxied_hits.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "respect-rules: true 时海外 DNS 必须经 PROXY 出站而非直连"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

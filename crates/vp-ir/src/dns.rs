@@ -8,12 +8,14 @@ pub struct DnsSpec {
     pub listen: Option<String>,
     pub ipv6: bool,
     pub default_nameserver: Vec<String>,
+    pub proxy_server_nameserver: Vec<String>,
     pub nameserver: Vec<String>,
     pub fallback: Vec<String>,
     pub fallback_filter: Option<FallbackFilterSpec>,
     pub nameserver_policy: HashMap<String, String>,
     pub hosts: HashMap<String, Vec<IpAddr>>,
     pub fake_ip: Option<FakeIpSpec>,
+    pub respect_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

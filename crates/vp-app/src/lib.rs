@@ -585,6 +585,8 @@ pub struct App {
     pub dns_status: Arc<RwLock<DnsStatus>>,
     /// 全局 DNS 解析器（启动时快照；热重载后请优先通过 `dns_handle.resolver()` 获取最新实例）
     pub dns: Arc<Resolver>,
+    /// 代理节点自身域名专用解析器（`dns.proxy-server-nameserver`，不走 respect-rules，防死锁）
+    pub node_resolver: Arc<Resolver>,
     /// 可热替换的 DNS 运行时句柄（standalone `dns.listen` 与 TUN DNS 均读取此句柄）
     pub dns_handle: Arc<vp_dns::DnsRuntimeHandle>,
     /// 最近一次热重载后需要重启才能生效的配置字段列表
@@ -969,7 +971,8 @@ async fn commit_reload_locked(
         new_dns_snap.ipv6,
     );
     vp_tun::clear_dns_fail_cache();
-    vp_transport::set_global_node_resolver(new_dns_snap.resolver.clone(), new_dns_snap.ipv6);
+    vp_dns::flush_conn_pool();
+    vp_transport::set_global_node_resolver(new_app.node_resolver.clone(), new_dns_snap.ipv6);
     vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
     // 旧配置那一代的 rule-provider 刷新任务必须停掉：它们拿着旧 rules_spec /
     // 旧 providers / 旧 geosite，继续跑会把旧规则 swap 进刚换上的新 Router。
@@ -1227,12 +1230,22 @@ impl App {
                 base_resolver
                     .with_policies(policies)
                     .with_default_nameservers(cfg.dns.default_nameserver.clone())
+                    .with_respect_rules(cfg.dns.respect_rules)
             } else {
                 Resolver::system()
             }
             .with_hosts(hosts_map)
             .with_fake_ip(global_fake_pool.clone()),
         );
+        let node_resolver = if cfg.dns.enable && !cfg.dns.proxy_server_nameserver.is_empty() {
+            Arc::new(
+                Resolver::new(cfg.dns.proxy_server_nameserver.clone())
+                    .with_default_nameservers(cfg.dns.default_nameserver.clone())
+                    .with_cache_enabled(cfg.dns.cache_enabled()),
+            )
+        } else {
+            dns.clone()
+        };
         let t_dns = t_start.elapsed();
         let dns_handle = Arc::new(vp_dns::DnsRuntimeHandle::new(
             dns.clone(),
@@ -1241,9 +1254,12 @@ impl App {
             cfg.dns.is_ipv6(cfg.ipv6),
         ));
         if start_listeners {
-            // 节点自身的域名拨号走全局解析器（多上游并集 + 缓存 + 竞速拨号，
-            // 对抗节点域名被污染/多 A 记录中混有失效地址导致的"时通时不通"）
-            vp_transport::set_global_node_resolver(dns.clone(), cfg.dns.is_ipv6(cfg.ipv6));
+            // 节点自身的域名拨号优先使用 proxy-server-nameserver（不走 respect-rules，防代理环路），
+            // 否则退回主解析器（内建 IN_DNS_DIAL 重入保护）。
+            vp_transport::set_global_node_resolver(
+                node_resolver.clone(),
+                cfg.dns.is_ipv6(cfg.ipv6),
+            );
             // ECH（ech-opts）的 HTTPS(type65) 记录查询也走全局解析器
             vp_transport::tls::set_global_resolver(dns.clone());
         }
@@ -1378,6 +1394,31 @@ impl App {
         })?;
 
         let router_handle = Arc::new(RouterHandle::new(router));
+        // 绑定路由器 DNS 出站拨号器：`dns.respect-rules: true` 或 `#PROXY` 等 `#detour` 片段
+        // 均经由路由器选路或指定出站建立 DoH/DoT/TCP 上游连接（使用 Weak 避免 App 析构环引用）。
+        {
+            let router_weak = Arc::downgrade(&router_handle);
+            let dns_dialer: vp_dns::DnsDialFn = Arc::new(move |dst, explicit_detour| {
+                let router_weak = router_weak.clone();
+                Box::pin(async move {
+                    let router = router_weak
+                        .upgrade()
+                        .ok_or_else(|| Error::Other("router dropped".into()))?;
+                    let sess = vp_core::Session::new_tcp(Arc::from("dns"), None, dst.clone());
+                    let outbound = if let Some(ref target) = explicit_detour {
+                        router
+                            .current()
+                            .outbound(target)
+                            .ok_or_else(|| Error::Config(format!("DNS 出站 {target:?} 不存在")))?
+                    } else {
+                        router.pick(&sess).await.outbound
+                    };
+                    let stream = outbound.connect_stream(&sess, &dst).await?;
+                    Ok(Box::new(stream) as vp_dns::BoxedDnsStream)
+                })
+            });
+            dns.set_dialer(dns_dialer);
+        }
         let stats = Arc::new(Stats::default());
         // 连接资源预算（审计报告任务2）：缺省不限，配置后生效
         stats.conn_budget.configure(vp_common::ResourceLimits {
@@ -1761,6 +1802,7 @@ impl App {
             tun_status,
             dns_status,
             dns,
+            node_resolver,
             dns_handle,
             restart_required_fields,
             user_manager,

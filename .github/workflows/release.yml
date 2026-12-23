@@ -67,11 +67,11 @@ jobs:
             bin_name: vpcore
             archive_format: tar.gz
             use_cross: true
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             bin_name: vpcore
             archive_format: tar.gz
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             bin_name: vpcore
             archive_format: tar.gz
@@ -184,7 +184,7 @@ jobs:
   build-ios:
     name: Build Mobile (iOS)
     needs: [ gate ]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     continue-on-error: true
     steps:
       - name: Checkout repository

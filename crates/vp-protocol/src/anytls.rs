@@ -33,8 +33,6 @@ use vp_core::session::Session;
 use vp_core::stream::ProxyStream;
 use vp_core::{Inbound, Outbound};
 
-use crate::direct::DirectOutbound;
-use vp_dns::Resolver;
 use vp_transport as transport;
 
 const CMD_WASTE: u8 = 0;
@@ -651,7 +649,8 @@ pub struct AnytlsInbound {
     tag: Arc<str>,
     passwords: Vec<[u8; PASSWORD_LEN]>,
     padding: PaddingFactory,
-    direct: Arc<DirectOutbound>,
+    user_mgr: Option<Arc<vp_core::UserManager>>,
+    gate: Option<Arc<vp_core::InboundGate>>,
 }
 
 impl AnytlsInbound {
@@ -668,7 +667,19 @@ impl AnytlsInbound {
         passwords: &[String],
         scheme: Option<&[u8]>,
     ) -> Result<Self> {
-        if passwords.is_empty() {
+        Self::with_gate(bind, port, tag, passwords, scheme, None, None)
+    }
+
+    pub fn with_gate(
+        bind: &str,
+        port: u16,
+        tag: &str,
+        passwords: &[String],
+        scheme: Option<&[u8]>,
+        user_mgr: Option<Arc<vp_core::UserManager>>,
+        gate: Option<Arc<vp_core::InboundGate>>,
+    ) -> Result<Self> {
+        if passwords.is_empty() && user_mgr.as_ref().is_none_or(|m| m.is_empty()) {
             return Err(Error::Config("anytls 入站需要至少一个密码".into()));
         }
         let padding = PaddingFactory::new(scheme.unwrap_or(DEFAULT_PADDING_SCHEME))?;
@@ -681,7 +692,8 @@ impl AnytlsInbound {
                 .map(|p| -> [u8; PASSWORD_LEN] { Sha256::digest(p.as_bytes()).into() })
                 .collect(),
             padding,
-            direct: Arc::new(DirectOutbound::new(Arc::new(Resolver::system()), false)),
+            user_mgr,
+            gate,
         })
     }
 
@@ -689,14 +701,30 @@ impl AnytlsInbound {
         self: &Arc<Self>,
         stream: tokio::net::TcpStream,
         src: SocketAddr,
-        _ctx: &InboundCtx,
+        ctx: &InboundCtx,
     ) -> Result<()> {
         let mut io = stream;
         // 认证：32 字节 sha256(password) + 握手 padding
         let mut pw = [0u8; PASSWORD_LEN];
         io.read_exact(&mut pw).await?;
-        if !self.passwords.contains(&pw) {
+        let user = if let Some(ref mgr) = self.user_mgr {
+            if let Some(u) = mgr.get_user_by_sha256(&pw) {
+                if u.is_quota_exceeded() {
+                    return Err(Error::Proto("anytls: 用户配额已超限"));
+                }
+                Some(u)
+            } else if self.passwords.contains(&pw) {
+                None
+            } else {
+                return Err(Error::Proto("anytls: 密码错误"));
+            }
+        } else if self.passwords.contains(&pw) {
+            None
+        } else {
             return Err(Error::Proto("anytls: 密码错误"));
+        };
+        if let Some(ref g) = self.gate {
+            g.mark_authenticated(src.ip());
         }
         let mut plen = [0u8; 2];
         io.read_exact(&mut plen).await?;
@@ -791,11 +819,17 @@ impl AnytlsInbound {
                                     return Err(e);
                                 }
                             };
+                            if let Some(ref u) = user {
+                                if u.is_quota_exceeded() {
+                                    streams.remove(&sid);
+                                    return Err(Error::Proto("anytls: 用户配额已超限"));
+                                }
+                            }
                             let rest = buf[used..].to_vec();
                             let (tx, rx) = mpsc::channel(64);
                             *state = StreamState::Open(tx);
                             tokio::spawn(pump_stream(
-                                self.direct.clone(),
+                                ctx.clone(),
                                 self.tag.clone(),
                                 src,
                                 dst,
@@ -804,6 +838,7 @@ impl AnytlsInbound {
                                 rx,
                                 rest,
                                 writer.clone(),
+                                user.clone(),
                             ));
                         }
                     }
@@ -847,10 +882,28 @@ impl<W: AsyncWrite + Unpin> ServerWriter<W> {
     }
 }
 
-/// 单条流的转发：anytls PSH/FIN ⇄ 目标 TCP
+/// RAII 连接清理守卫：确保流结束或被 cancel 时移除连接表并关闭连接计数
+struct StreamGuard {
+    table: Arc<vp_core::ConnTable>,
+    id: u64,
+    stats: Arc<vp_common::Stats>,
+    user: Option<Arc<vp_core::UserAccount>>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.table.remove(self.id);
+        self.stats.conn_close();
+        if let Some(ref u) = self.user {
+            u.conn_close();
+        }
+    }
+}
+
+/// 单条流的转发：anytls PSH/FIN ⇄ 目标 TCP（经 Router 选路、IN-USER 分流与用户配额/限速）
 #[allow(clippy::too_many_arguments)]
 async fn pump_stream(
-    direct: Arc<DirectOutbound>,
+    ctx: InboundCtx,
     tag: Arc<str>,
     src: SocketAddr,
     dst: DstAddr,
@@ -859,9 +912,11 @@ async fn pump_stream(
     mut rx: mpsc::Receiver<Vec<u8>>,
     initial: Vec<u8>,
     writer: Arc<Mutex<ServerWriter<tokio::net::tcp::OwnedWriteHalf>>>,
+    user: Option<Arc<vp_core::UserAccount>>,
 ) {
-    let sess = Session::new_tcp(tag, Some(src), dst.clone());
-    let mut remote = match direct.connect_stream(&sess, &dst).await {
+    let mut sess = Session::new_tcp(tag.clone(), Some(src), dst.clone());
+    let (res, rule_tag, chain_tag) = crate::pick_tcp_route(&ctx, &mut sess, user.as_ref()).await;
+    let mut remote = match res.outbound.connect_stream(&sess, &dst).await {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
@@ -880,19 +935,81 @@ async fn pump_stream(
             .write_packet(&frame(CMD_SYNACK, sid, &[]))
             .await;
     }
-    if !initial.is_empty() && remote.write_all(&initial).await.is_err() {
-        return;
+
+    let meta = vp_core::conn_table::ConnMeta {
+        id: sess.id,
+        inbound: tag,
+        network: "tcp",
+        host: dst.host.to_string(),
+        dst_port: dst.port,
+        src: Some(src.to_string()),
+        process: None,
+        user: user.as_ref().map(|u| u.username.clone()),
+        rule: rule_tag,
+        chain: Some(chain_tag.into()),
+        start: vp_common::now_millis(),
+    };
+    let reg = ctx.conns.register(meta);
+    ctx.stats.conn_open();
+    if let Some(ref u) = user {
+        u.conn_open();
+    }
+    let _guard = StreamGuard {
+        table: ctx.conns.clone(),
+        id: reg.id,
+        stats: ctx.stats.clone(),
+        user: user.clone(),
+    };
+    let limiter = user.as_ref().and_then(|u| u.limiter.clone());
+
+    if !initial.is_empty() {
+        let up_n = initial.len();
+        if let Some(ref l) = limiter {
+            if let Some(ref up_bucket) = l.up {
+                up_bucket.acquire(up_n).await;
+            }
+        }
+        ctx.stats.add_up(up_n as u64);
+        reg.up
+            .fetch_add(up_n as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ref u) = user {
+            u.add_up(up_n as u64);
+            if u.is_quota_exceeded() {
+                return;
+            }
+        }
+        if remote.write_all(&initial).await.is_err() {
+            return;
+        }
     }
     let mut b = vec![0u8; 16384];
     let mut client_eof = false;
     loop {
         tokio::select! {
+            _ = reg.cancel.cancelled() => {
+                let _ = writer.lock().await.write_packet(&frame(CMD_FIN, sid, &[])).await;
+                break;
+            }
             n = remote.read(&mut b) => match n {
                 Ok(0) | Err(_) => {
                     let _ = writer.lock().await.write_packet(&frame(CMD_FIN, sid, &[])).await;
                     break;
                 }
                 Ok(n) => {
+                    if let Some(ref l) = limiter {
+                        if let Some(ref down_bucket) = l.down {
+                            down_bucket.acquire(n).await;
+                        }
+                    }
+                    ctx.stats.add_down(n as u64);
+                    reg.down.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(ref u) = user {
+                        u.add_down(n as u64);
+                        if u.is_quota_exceeded() {
+                            let _ = writer.lock().await.write_packet(&frame(CMD_FIN, sid, &[])).await;
+                            break;
+                        }
+                    }
                     let mut payload = Vec::with_capacity(n + FRAME_OVERHEAD);
                     let mut rest: &[u8] = &b[..n];
                     while !rest.is_empty() {
@@ -907,6 +1024,20 @@ async fn pump_stream(
             },
             rxv = rx.recv(), if !client_eof => match rxv {
                 Some(data) => {
+                    let up_n = data.len();
+                    if let Some(ref l) = limiter {
+                        if let Some(ref up_bucket) = l.up {
+                            up_bucket.acquire(up_n).await;
+                        }
+                    }
+                    ctx.stats.add_up(up_n as u64);
+                    reg.up.fetch_add(up_n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(ref u) = user {
+                        u.add_up(up_n as u64);
+                        if u.is_quota_exceeded() {
+                            break;
+                        }
+                    }
                     if remote.write_all(&data).await.is_err() {
                         break;
                     }
@@ -970,6 +1101,11 @@ impl Inbound for AnytlsInbound {
             loop {
                 match listener.accept().await {
                     Ok((stream, src)) => {
+                        if let Some(ref g) = this.gate {
+                            if !g.check_accept(src.ip()) {
+                                continue;
+                            }
+                        }
                         transport::tune(&stream);
                         let this = this.clone();
                         let ctx = ctx.clone();
@@ -1335,5 +1471,57 @@ mod tests {
         .expect("AnyTLS 回压测试超时");
         assert_eq!(got.len(), expected.len(), "回压下载荷长度不得膨胀或截断");
         assert_eq!(got, expected, "回压下载荷不得重复或错字节");
+    }
+
+    #[tokio::test]
+    async fn anytls_inbound_sets_inbound_user_and_picks_route() {
+        let echo = echo_server().await;
+        let echo_addr = echo.local_addr().unwrap();
+
+        let mgr = Arc::new(vp_core::UserManager::new());
+        mgr.add_user(Arc::new(vp_core::UserAccount::new(
+            "test1",
+            "9daffb4295e6",
+            None,
+            None,
+        )));
+        let router = Arc::new(crate::test_support::RecordingRouter::new());
+        let ctx = InboundCtx {
+            router: router.clone(),
+            stats: Arc::new(vp_common::Stats::default()),
+            conns: Arc::new(vp_core::ConnTable::new()),
+        };
+        let server = Arc::new(
+            AnytlsInbound::with_gate(
+                "127.0.0.1",
+                0,
+                "anytls-in",
+                &["9daffb4295e6".to_string()],
+                None,
+                Some(mgr),
+                None,
+            )
+            .unwrap(),
+        );
+        let port = server.clone().start(ctx).await.unwrap();
+
+        let out = outbound_plain("127.0.0.1", port, "9daffb4295e6");
+        let dst = DstAddr::new("127.0.0.1", echo_addr.port());
+        let sess = Session::new_tcp("t".into(), None, dst.clone());
+        let mut s = timeout(Duration::from_secs(5), out.connect_stream(&sess, &dst))
+            .await
+            .unwrap()
+            .unwrap();
+        s.write_all(b"hi-test1").await.unwrap();
+        let mut buf = [0u8; 8];
+        timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"hi-test1");
+        assert_eq!(
+            router.recorded_users.lock().unwrap().as_slice(),
+            &[Some("test1".to_string())]
+        );
     }
 }

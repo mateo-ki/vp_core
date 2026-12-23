@@ -1,10 +1,14 @@
 //! 多用户认证、流量配额管控与 QoS 限速状态管理 (User Accounting)
 
 use crate::rate_limit::{BandwidthLimiter, BrutalPacer};
-use sha2::{Digest, Sha224};
+use sha2::{Digest, Sha224, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+fn sha256_bytes(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
 
 fn sha224_hex(s: &str) -> String {
     let mut hasher = Sha224::new();
@@ -135,6 +139,7 @@ pub struct UserManager {
     users_by_secret: std::sync::RwLock<HashMap<String, Arc<UserAccount>>>,
     users_by_name: std::sync::RwLock<HashMap<String, Arc<UserAccount>>>,
     users_by_trojan_hex: std::sync::RwLock<HashMap<String, Arc<UserAccount>>>,
+    users_by_sha256: std::sync::RwLock<HashMap<[u8; 32], Arc<UserAccount>>>,
     users_by_uuid: std::sync::RwLock<HashMap<[u8; 16], Arc<UserAccount>>>,
 }
 
@@ -144,6 +149,7 @@ impl UserManager {
             users_by_secret: std::sync::RwLock::new(HashMap::new()),
             users_by_name: std::sync::RwLock::new(HashMap::new()),
             users_by_trojan_hex: std::sync::RwLock::new(HashMap::new()),
+            users_by_sha256: std::sync::RwLock::new(HashMap::new()),
             users_by_uuid: std::sync::RwLock::new(HashMap::new()),
         }
     }
@@ -162,6 +168,10 @@ impl UserManager {
             .write()
             .unwrap()
             .insert(hex, user.clone());
+        self.users_by_sha256
+            .write()
+            .unwrap()
+            .insert(sha256_bytes(&user.secret), user.clone());
         if let Some(uuid) = parse_uuid_bytes(&user.secret) {
             self.users_by_uuid.write().unwrap().insert(uuid, user);
         }
@@ -171,6 +181,7 @@ impl UserManager {
         let mut by_sec = self.users_by_secret.write().unwrap();
         let mut by_name = self.users_by_name.write().unwrap();
         let mut by_trojan = self.users_by_trojan_hex.write().unwrap();
+        let mut by_sha256 = self.users_by_sha256.write().unwrap();
         let mut by_uuid = self.users_by_uuid.write().unwrap();
 
         let user = if let Some(user) = by_sec.remove(target) {
@@ -185,6 +196,7 @@ impl UserManager {
 
         if let Some(ref u) = user {
             by_trojan.remove(&sha224_hex(&u.secret));
+            by_sha256.remove(&sha256_bytes(&u.secret));
             if let Some(uuid) = parse_uuid_bytes(&u.secret) {
                 by_uuid.remove(&uuid);
             }
@@ -230,6 +242,10 @@ impl UserManager {
 
     pub fn get_user_by_trojan_hex(&self, hex: &str) -> Option<Arc<UserAccount>> {
         self.users_by_trojan_hex.read().unwrap().get(hex).cloned()
+    }
+
+    pub fn get_user_by_sha256(&self, hash: &[u8; 32]) -> Option<Arc<UserAccount>> {
+        self.users_by_sha256.read().unwrap().get(hash).cloned()
     }
 
     /// 根据 16 字节 UUID 凭据认证 VLESS 用户并检查配额

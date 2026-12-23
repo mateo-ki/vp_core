@@ -2131,3 +2131,129 @@ async fn supervisor_recovers_after_failed_open_and_stops_cleanly() {
         .unwrap()
         .unwrap();
 }
+
+/// Issue #11：anytls DSL 具名用户 + IN-USER 规则端到端（test1 → PROXY/socks5，test2 → REJECT）
+#[tokio::test]
+async fn anytls_in_user_dsl_routing_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 256];
+                while let Ok(n) = s.read(&mut b).await {
+                    if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // 上游 PROXY 节点的真实本地 socks5 服务，通过 App::start 拉起，确保只有命中 PROXY 才能到达 echo
+    let up_cfg = "
+listeners:
+  - name: up-socks
+    type: socks5
+    port: 0
+rules:
+  - MATCH,DIRECT
+";
+    let up_app = App::start(up_cfg, vp_config::Format::Yaml, &std::env::temp_dir(), true)
+        .await
+        .unwrap();
+    let up_port = up_app
+        .listen_ports
+        .iter()
+        .find(|(t, _)| t == "up-socks")
+        .map(|(_, p)| *p)
+        .unwrap();
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ts = vp_common::now_millis();
+    let cert_path = std::env::temp_dir().join(format!("anytls_cert_{ts}.pem"));
+    let key_path = std::env::temp_dir().join(format!("anytls_key_{ts}.pem"));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    let cert_str = cert_path.to_str().unwrap().replace('\\', "/");
+    let key_str = key_path.to_str().unwrap().replace('\\', "/");
+
+    // 按 Issue #11 用户原样写法（IN-USER, test1,"PROXY" + users uuid）
+    let dsl = format!(
+        r#"
+inbound server "anytls-in" anytls {{
+    listen: "127.0.0.1:0"
+    cert: "{cert_str}"
+    key: "{key_str}"
+    users: [{{ name: "test1", uuid: "9daffb4295e6" }}, {{ name: "test2", uuid: "other-secret" }}]
+}}
+node "PROXY" socks5 {{
+    server: "127.0.0.1"
+    port: {up_port}
+}}
+route {{
+    IN-USER, test1,"PROXY"
+    _ => REJECT
+}}
+"#
+    );
+
+    let app = App::start(&dsl, vp_config::Format::Dsl, &std::env::temp_dir(), true)
+        .await
+        .unwrap();
+    let anytls_port = app
+        .listen_ports
+        .iter()
+        .find(|(t, _)| t == "anytls-in")
+        .map(|(_, p)| *p)
+        .expect("anytls listener 应已监听");
+
+    let mk_out = |pw: &str| {
+        vp_protocol::anytls::AnytlsOutbound::new(&vp_config::AnytlsCfg {
+            server: "127.0.0.1".into(),
+            port: anytls_port,
+            password: pw.into(),
+            server_name: Some("localhost".into()),
+            skip_cert_verify: true,
+            client_fingerprint: None,
+            alpn: None,
+            reality_opts: None,
+            udp: false,
+        })
+        .unwrap()
+    };
+
+    // test1 命中 IN-USER -> PROXY 转发回显成功
+    let dst = vp_common::DstAddr::ip("127.0.0.1".parse().unwrap(), echo_port);
+    let sess = vp_core::Session::new_tcp("t".into(), None, dst.clone());
+    let mut s1 = mk_out("9daffb4295e6")
+        .connect_stream(&sess, &dst)
+        .await
+        .unwrap();
+    s1.write_all(b"anytls-test1-ok").await.unwrap();
+    let mut buf = [0u8; 15];
+    tokio::time::timeout(std::time::Duration::from_secs(5), s1.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"anytls-test1-ok");
+
+    // test2 未命中 IN-USER, test1 → REJECT
+    let mut s2 = mk_out("other-secret")
+        .connect_stream(&sess, &dst)
+        .await
+        .unwrap();
+    let _ = s2.write_all(b"should-reject").await;
+    let mut b2 = [0u8; 16];
+    let r2 = tokio::time::timeout(std::time::Duration::from_secs(5), s2.read(&mut b2))
+        .await
+        .unwrap();
+    assert!(
+        matches!(r2, Ok(0) | Err(_)),
+        "test2 应被 REJECT 拦截: {r2:?}"
+    );
+
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
+}

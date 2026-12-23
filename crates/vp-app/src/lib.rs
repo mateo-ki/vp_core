@@ -2317,12 +2317,32 @@ fn build_listener(
             })
         }
         "anytls" => {
-            if l.users.is_empty() {
-                return Err(Error::Config("anytls listener 需要 users（密码）".into()));
+            populate_user_manager(&global_user_mgr, &l.user_configs, &l.users);
+            let mut users = l.users.clone();
+            for u in &l.user_configs {
+                if !users.iter().any(|s| s == &u.secret) {
+                    users.push(u.secret.clone());
+                }
             }
-            finish_tcp_listener(l, tag, gate, &[], |bind, port| {
-                Ok(Arc::new(vp_protocol::anytls::AnytlsInbound::new(
-                    bind, port, tag, &l.users,
+            for u in global_user_mgr.all_users() {
+                if !users.iter().any(|s| s == &*u.secret) {
+                    users.push(u.secret.to_string());
+                }
+            }
+            if users.is_empty() {
+                return Err(Error::Config(
+                    "anytls listener 需要 users（密码）或 user_configs".into(),
+                ));
+            }
+            finish_tcp_listener(l, tag, gate.clone(), &[], move |bind, port| {
+                Ok(Arc::new(vp_protocol::anytls::AnytlsInbound::with_gate(
+                    bind,
+                    port,
+                    tag,
+                    &users,
+                    None,
+                    Some(global_user_mgr),
+                    gate,
                 )?))
             })
         }

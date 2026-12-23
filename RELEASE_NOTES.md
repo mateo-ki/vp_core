@@ -1,3 +1,14 @@
+# 🚀 VP_Core v1.7.16 发布说明 / Release Notes：修复 AnyTLS 入站 `IN-USER` 按用户分流与多用户认证
+
+> **"修复 AnyTLS 服务端入站绕过路由器与未接入 `UserManager` 导致的 `IN-USER` 规则失效缺陷（#11），补全 SHA-256 多用户映射、流量配额、限速与连接表追踪。"**
+
+### 🛠️ Bug 修复（`vp-core`, `vp-protocol`, `vp-app`）
+- **AnyTLS 入站接入完整路由与 `UserManager`（#11）**：
+  - `UserManager` 新增 `users_by_sha256` 索引与 `get_user_by_sha256()` 方法，将 AnyTLS 握手的 `sha256(password)` 凭据绑定到对应的具名用户（如 `users: [{ name: "test1", uuid: "..." }]`）。
+  - `AnytlsInbound` 新增 `with_gate(...)`，将 `pump_stream` 从原硬编码 `DirectOutbound` 改为通过 `pick_tcp_route(&ctx, &mut sess, user.as_ref())` 经完整路由分流并注入 `sess.inbound_user`，同时补全 `ConnTable` 登记/取消、`Stats` 统计及用户流量配额与 `BandwidthLimiter` 限速管控；`"anytls"` 监听器接入 `populate_user_manager` 与 `InboundGate`。
+
+---
+
 # 🚀 VP_Core v1.7.15 发布说明 / Release Notes：Hysteria v1 协议完善（wechat-video / 端口跳跃）与 Hysteria1Inbound 服务端入站
 
 > **"完善 Hysteria v1 出站协议支持（新增 `wechat-video` 伪装、端口跳跃与非零默认速率，修复带混淆 `AsyncUdpSocket` Waker 死锁缺陷），并新增 `Hysteria1Inbound` 服务端入站与双向跨内核实测验证。"**

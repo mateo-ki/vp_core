@@ -1,3 +1,17 @@
+# 🚀 VP_Core v1.7.19 发布说明 / Release Notes：WireGuard IPv6 SACK/重组窗口修复、DNS 并发重入修复与多用户热重载支持
+
+> **"升级 `smoltcp` 至 `0.12` 修复主动建连缺失 TCP SACK 导致跨洋 WireGuard 隧道大页面卡顿的问题，扩展乱序重组窗口并缩短 `NoCurrentSession` 重握手退避；修复多并发 DoH 拨号递归与平滑热重载多用户同步缺陷。"**
+
+### 🌐 WireGuard IPv6 传输与 DNS 稳定性修复（`vp-protocol`, `vp-dns`, `Cargo.toml`）
+- **升级 `smoltcp` 至 `0.12` 并启用 32 段乱序重组**：修复 `smoltcp 0.11` 主动 `SynSent` 握手漏设 `remote_has_sack` 导致隧道内出向 ACK 始终不携带 SACK 块的缺陷，并开启 `assembler-max-segment-count-32`（由 4 扩展至 32），消除高丢包/乱序 IPv6 WireGuard 链路下拉取大页面的 2s RTO 连环停顿与 `too many holes` 断流。
+- **WireGuard 快速重握手与 DNS 并发防重入**：`NoCurrentSession` 日志补充 `receiver_idx` 观测并触发 1s 限频快速重握手（`format_handshake_initiation`）；修复 `vp-dns` 在 `JoinSet` 并发拨号境外 DoH 时丢失 `IN_DNS_DIAL` task-local 上下文引发的递归拨号栈溢出，并将 `QUERY_TIMEOUT` 从 `3s` 上调至 `5s` 适配冷启动握手延迟。
+
+### 👥 多用户热重载与路由一致性增强（`vp-app`, `vp-protocol`, `vp-router`, `vp-config`, `vp-bin`）
+- **多用户热同步与 SS UDP 补齐**：扩展 `UserManager` 在动态监听器的热重载增删同步，补齐 `SsInbound::serve_udp` 对动态 `user_manager` 的实时鉴权支持，并规范 `mux_in` Trojan 十六进制哈希大小写归一化与 `PUT /configs` staging 重载路径保留。
+- **自适应绕过隔离**：在启用 `IN-USER` / `PROCESS-NAME` 等会话态规则时避免 `adaptive::is_blocked` 抢先覆盖显式用户分流规则。
+
+---
+
 # 🚀 VP_Core v1.7.18 发布说明 / Release Notes：纯 IPv6 WireGuard 隧道、节点 `ip-version` 策略与握手重传修复
 
 > **"支持仅有 IPv6 隧道地址（无 IPv4）的 WireGuard 出站节点与每节点 `ip-version`（`dual` / `ipv4` / `ipv6` / `ipv4-prefer` / `ipv6-prefer`）解析策略，改由 `boringtun::Tunn::update_timers()` 驱动标准握手重传与保活，并经 Route64 实测打通全链路。"**

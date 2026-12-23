@@ -1099,16 +1099,25 @@ impl VmessInbound {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let mut matched: Option<([u8; 16], Option<Arc<vp_core::UserAccount>>)> = None;
-        for u in &self.users {
-            if let Some((ts, _)) = kdf::decode_auth_id(&u.cmd_key, &auth_id) {
-                if (ts - now).abs() <= kdf::AUTH_WINDOW_SECS {
-                    let live_acct = if let Some(mgr) = &self.user_mgr {
-                        mgr.get_user_by_uuid(&u.id).or_else(|| u.account.clone())
-                    } else {
-                        u.account.clone()
-                    };
-                    matched = Some((u.cmd_key, live_acct));
-                    break;
+        if let Some(mgr) = &self.user_mgr {
+            for acct in mgr.all_users() {
+                if let Ok(id) = kdf::parse_uuid(&acct.secret) {
+                    let cmd_key = kdf::uuid_to_cmd_key(&id);
+                    if let Some((ts, _)) = kdf::decode_auth_id(&cmd_key, &auth_id) {
+                        if (ts - now).abs() <= kdf::AUTH_WINDOW_SECS {
+                            matched = Some((cmd_key, Some(acct)));
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            for u in &self.users {
+                if let Some((ts, _)) = kdf::decode_auth_id(&u.cmd_key, &auth_id) {
+                    if (ts - now).abs() <= kdf::AUTH_WINDOW_SECS {
+                        matched = Some((u.cmd_key, u.account.clone()));
+                        break;
+                    }
                 }
             }
         }

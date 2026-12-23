@@ -37,7 +37,7 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint};
 
 use bytes::{Buf, Bytes};
 use vp_common::{DstAddr, Error, Result};
@@ -1686,11 +1686,11 @@ struct QueueDevice {
 
 struct OvpnRxToken(Vec<u8>);
 impl RxToken for OvpnRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
+    fn consume<R, F>(self, f: F) -> R
     where
-        F: FnOnce(&mut [u8]) -> R,
+        F: FnOnce(&[u8]) -> R,
     {
-        f(&mut self.0)
+        f(&self.0)
     }
 }
 
@@ -1900,7 +1900,7 @@ async fn stack_task(
     local_v4: std::net::Ipv4Addr,
     ready: oneshot::Sender<()>,
 ) {
-    let iface_v4 = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(local_v4.into(), 32));
+    let iface_v4 = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(local_v4, 32));
     let mut config = IfaceConfig::new(smoltcp::wire::HardwareAddress::Ip);
     config.random_seed = vp_common::now_millis();
     let mut device = QueueDevice { q: q.clone() };
@@ -1952,10 +1952,7 @@ fn connect_session(
     let IpAddr::V4(dst_v4) = dst.ip() else {
         return Err(Error::Config("openvpn 隧道暂仅支持 IPv4 目标".into()));
     };
-    iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address(dst_v4.octets()))
-        .ok();
+    iface.routes_mut().add_default_ipv4_route(dst_v4).ok();
     let local = IpEndpoint::new(local_v4.into(), next_local_port());
     let remote = IpEndpoint::from(dst);
     let rx_buf = tcp::SocketBuffer::new(vec![0u8; SOCK_BUF]);
@@ -2148,14 +2145,8 @@ fn pump_sessions(sockets: &mut SocketSet<'_>, sessions: &mut HashMap<u64, Sess>)
 /// smoltcp IpEndpoint → std SocketAddr
 fn endpoint_to_std(ep: IpEndpoint) -> SocketAddr {
     match ep.addr {
-        IpAddress::Ipv4(v4) => SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4.0)),
-            ep.port,
-        ),
-        IpAddress::Ipv6(v6) => SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6.0)),
-            ep.port,
-        ),
+        IpAddress::Ipv4(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), ep.port),
+        IpAddress::Ipv6(v6) => SocketAddr::new(std::net::IpAddr::V6(v6), ep.port),
     }
 }
 

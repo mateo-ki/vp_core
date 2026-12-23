@@ -260,11 +260,7 @@ impl TrojanInbound {
                 }
                 (true, Some(u))
             } else {
-                let m = self.passwords.iter().any(|h| {
-                    let expect: String = h.iter().map(|b| format!("{b:02x}")).collect();
-                    expect == hex
-                });
-                (m, None)
+                (false, None)
             }
         } else {
             let m = self.passwords.iter().any(|h| {

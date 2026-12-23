@@ -69,11 +69,11 @@ pub struct QueueDevice {
 
 pub struct StackRxToken(Vec<u8>);
 impl RxToken for StackRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
+    fn consume<R, F>(self, f: F) -> R
     where
-        F: FnOnce(&mut [u8]) -> R,
+        F: FnOnce(&[u8]) -> R,
     {
-        f(&mut self.0)
+        f(&self.0)
     }
 }
 
@@ -202,10 +202,10 @@ pub async fn stack_task_with_addrs(
     );
     iface.update_ip_addrs(|addrs| {
         if let Some(v4) = local_v4 {
-            let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(v4.into(), 32)));
+            let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(v4, 32)));
         }
         if let Some(v6) = local_v6 {
-            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6.into(), 128)));
+            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6, 128)));
         }
     });
     // 预设默认路由，确保首包即走 UDP（如远端 DNS）或 TCP 时路由表已就绪
@@ -494,14 +494,8 @@ fn pump_sessions(
 
 fn endpoint_to_std(ep: smoltcp::wire::IpEndpoint) -> SocketAddr {
     match ep.addr {
-        IpAddress::Ipv4(v4) => SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4.0)),
-            ep.port,
-        ),
-        IpAddress::Ipv6(v6) => SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6.0)),
-            ep.port,
-        ),
+        IpAddress::Ipv4(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), ep.port),
+        IpAddress::Ipv6(v6) => SocketAddr::new(std::net::IpAddr::V6(v6), ep.port),
     }
 }
 

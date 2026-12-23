@@ -514,7 +514,7 @@ pub struct UserConfig {
 }
 
 /// 服务端入站定义（支持 tproxy/redir/mixed/socks5/http/trojan/vmess/vless/ss/tuic/hysteria/hysteria2）
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ListenerCfg {
     pub name: String,
     /// trojan / vmess / vless / ss / anytls / mieru / brook / snell / naive / tuic / hysteria / hysteria2 / tproxy / redir / mixed / socks5 / http
@@ -1101,7 +1101,7 @@ pub struct HttpOpts {
 
 /// shadow-tls v3 伪装选项。字段全 Option 以容忍其它插件（如 simple-obfs）的
 /// plugin-opts 形状——只在 plugin 为 shadow-tls 时才要求 host/password。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ShadowTlsCfg {
     /// 伪装站域名（客户端写入 ClientHello SNI；服务端转发伪装目标）
     #[serde(default)]

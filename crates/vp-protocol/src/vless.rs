@@ -557,7 +557,7 @@ impl VlessInbound {
                             }
                             (true, Some(u))
                         } else {
-                            (self.uuids.contains(&uuid), None)
+                            (false, None)
                         }
                     } else {
                         let m = self.uuids.contains(&uuid);

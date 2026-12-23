@@ -631,7 +631,23 @@ impl SsInbound {
                 DstAddr,
                 Vec<u8>,
             )> = None;
-            if !self.user_keys.is_empty() {
+            if let Some(ref um) = self.user_manager {
+                for user in um.all_users() {
+                    if user.is_quota_exceeded() {
+                        continue;
+                    }
+                    let Ok(k) = self.cipher.derive_key(&user.secret) else {
+                        continue;
+                    };
+                    if let Ok((client_sid, dst, payload)) =
+                        crate::udp_out::ss_decode_client_udp_dgram(&self.cipher, &k, raw)
+                    {
+                        user.add_up(n as u64);
+                        matched_udp = Some((Some(user), k, client_sid, dst, payload));
+                        break;
+                    }
+                }
+            } else if !self.user_keys.is_empty() {
                 for (user, k) in &self.user_keys {
                     if user.is_quota_exceeded() {
                         continue;
@@ -797,7 +813,30 @@ impl SsInbound {
             if n == 0 {
                 return Err(Error::Proto("ss 入站: 首包中断"));
             }
-            if !self.user_keys.is_empty() {
+            if let Some(ref um) = self.user_manager {
+                for user in um.all_users() {
+                    if user.is_quota_exceeded() {
+                        continue;
+                    }
+                    let Ok(k) = self.cipher.derive_key(&user.secret) else {
+                        continue;
+                    };
+                    let Ok(sub) = self.cipher.subkey(&k, &salt) else {
+                        continue;
+                    };
+                    let Ok(mut dec) = AeadChunkCodec::new(&self.cipher, &sub) else {
+                        continue;
+                    };
+                    let probe = if is_2022 {
+                        dec.open_raw_record(&raw, 11)
+                    } else {
+                        dec.try_open_chunk(&raw)
+                    };
+                    if let Some(Ok((payload, used))) = probe {
+                        break 'identify Some((Some(user), k, dec, payload, used));
+                    }
+                }
+            } else if !self.user_keys.is_empty() {
                 for (user, k) in &self.user_keys {
                     if user.is_quota_exceeded() {
                         continue;

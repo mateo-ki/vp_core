@@ -713,8 +713,6 @@ impl AnytlsInbound {
                     return Err(Error::Proto("anytls: 用户配额已超限"));
                 }
                 Some(u)
-            } else if self.passwords.contains(&pw) {
-                None
             } else {
                 return Err(Error::Proto("anytls: 密码错误"));
             }

@@ -2383,3 +2383,312 @@ rules:
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// Issue #11：热重载动态增删 inbound users（以 anytls 多用户 + IN-USER 分流为例）应免重启即时生效
+#[tokio::test]
+async fn anytls_hot_reload_users_add_and_remove_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_echo(tag: &'static str) -> (u16, Arc<App>) {
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    if let Ok(n) = s.read(&mut b).await {
+                        if n > 0 {
+                            let mut resp = tag.as_bytes().to_vec();
+                            resp.push(b':');
+                            resp.extend_from_slice(&b[..n]);
+                            let _ = s.write_all(&resp).await;
+                        }
+                    }
+                });
+            }
+        });
+        let up_cfg = "
+listeners:
+  - name: up-socks
+    type: socks5
+    port: 0
+rules:
+  - MATCH,DIRECT
+";
+        let up_app = App::start(up_cfg, Format::Yaml, &std::env::temp_dir(), true)
+            .await
+            .unwrap();
+        let up_port = up_app
+            .listen_ports
+            .iter()
+            .find(|(t, _)| t == "up-socks")
+            .map(|(_, p)| *p)
+            .unwrap();
+        let _ = echo_port;
+        (up_port, up_app)
+    }
+
+    // 使用各自独立的 echo 服务区分命中哪个出站
+    let echo1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo1_port = echo1.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo1.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                if let Ok(n) = s.read(&mut b).await {
+                    if n > 0 {
+                        let _ = s.write_all(b"HIT_UP1").await;
+                    }
+                }
+            });
+        }
+    });
+    let echo2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo2_port = echo2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo2.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                if let Ok(n) = s.read(&mut b).await {
+                    if n > 0 {
+                        let _ = s.write_all(b"HIT_UP2").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let (up1_port, _up1_app) = spawn_echo("u1").await;
+    let (up2_port, _up2_app) = spawn_echo("u2").await;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ts = vp_common::now_millis();
+    let cert_path = std::env::temp_dir().join(format!("anytls_reload_cert_{ts}.pem"));
+    let key_path = std::env::temp_dir().join(format!("anytls_reload_key_{ts}.pem"));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    let cert_str = cert_path.to_str().unwrap().replace('\\', "/");
+    let key_str = key_path.to_str().unwrap().replace('\\', "/");
+
+    let mk_dsl = |users_block: &str, rules_block: &str| {
+        format!(
+            r#"
+inbound server "anytls-in" anytls {{
+    listen: "127.0.0.1:0"
+    cert: "{cert_str}"
+    key: "{key_str}"
+    users: [{users_block}]
+}}
+node "UP1" socks5 {{
+    server: "127.0.0.1"
+    port: {up1_port}
+}}
+node "UP2" socks5 {{
+    server: "127.0.0.1"
+    port: {up2_port}
+}}
+route {{
+    {rules_block}
+    _ => REJECT
+}}
+"#
+        )
+    };
+
+    let dsl1 = mk_dsl(
+        r#"{ name: "test1", uuid: "secret-1" }"#,
+        r#"IN-USER, test1, "UP1""#,
+    );
+    let app = App::start(&dsl1, Format::Dsl, &std::env::temp_dir(), true)
+        .await
+        .unwrap();
+    let anytls_port = app
+        .listen_ports
+        .iter()
+        .find(|(t, _)| t == "anytls-in")
+        .map(|(_, p)| *p)
+        .expect("anytls listener 应已监听");
+
+    let mk_out = |pw: &str| {
+        vp_protocol::anytls::AnytlsOutbound::new(&vp_config::AnytlsCfg {
+            server: "127.0.0.1".into(),
+            port: anytls_port,
+            password: pw.into(),
+            server_name: Some("localhost".into()),
+            skip_cert_verify: true,
+            client_fingerprint: None,
+            alpn: None,
+            reality_opts: None,
+            udp: false,
+        })
+        .unwrap()
+    };
+
+    // 1. 初始仅 test1 可连且走 UP1；未添加的 secret-2 应被拒绝
+    let dst1 = vp_common::DstAddr::ip("127.0.0.1".parse().unwrap(), echo1_port);
+    let mut s1 = mk_out("secret-1")
+        .connect_stream(
+            &vp_core::Session::new_tcp("t".into(), None, dst1.clone()),
+            &dst1,
+        )
+        .await
+        .unwrap();
+    s1.write_all(b"x").await.unwrap();
+    let mut b = [0u8; 7];
+    tokio::time::timeout(std::time::Duration::from_secs(5), s1.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"HIT_UP1");
+
+    let dst2 = vp_common::DstAddr::ip("127.0.0.1".parse().unwrap(), echo2_port);
+    let unauthed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        mk_out("secret-2").connect_stream(
+            &vp_core::Session::new_tcp("t".into(), None, dst2.clone()),
+            &dst2,
+        ),
+    )
+    .await;
+    if let Ok(Ok(mut stream)) = unauthed {
+        let _ = stream.write_all(b"x").await;
+        let mut rbuf = [0u8; 16];
+        let rr =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut rbuf)).await;
+        assert!(matches!(rr, Err(_) | Ok(Ok(0)) | Ok(Err(_))));
+    }
+
+    // 2. 热重载新增 test2 并分流至 UP2（无需重启内核）
+    let dsl2 = mk_dsl(
+        r#"{ name: "test1", uuid: "secret-1" }, { name: "test2", uuid: "secret-2" }"#,
+        "IN-USER, test1, \"UP1\"\n    IN-USER, test2, \"UP2\"",
+    );
+    app.reload_with_text(&dsl2).await.unwrap();
+    assert!(
+        app.restart_required_fields.read().unwrap().is_empty(),
+        "仅变更 anytls inbound users 不应标记需要重启: {:?}",
+        *app.restart_required_fields.read().unwrap()
+    );
+
+    let mut s2 = mk_out("secret-2")
+        .connect_stream(
+            &vp_core::Session::new_tcp("t".into(), None, dst2.clone()),
+            &dst2,
+        )
+        .await
+        .unwrap();
+    s2.write_all(b"y").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), s2.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"HIT_UP2");
+
+    // test1 仍走 UP1
+    let mut s1b = mk_out("secret-1")
+        .connect_stream(
+            &vp_core::Session::new_tcp("t".into(), None, dst1.clone()),
+            &dst1,
+        )
+        .await
+        .unwrap();
+    s1b.write_all(b"z").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), s1b.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"HIT_UP1");
+
+    // 3. 热重载移除 test1 后，secret-1 应立即被拒绝，test2 仍正常工作
+    let dsl3 = mk_dsl(
+        r#"{ name: "test2", uuid: "secret-2" }"#,
+        r#"IN-USER, test2, "UP2""#,
+    );
+    app.reload_with_text(&dsl3).await.unwrap();
+    let removed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        mk_out("secret-1").connect_stream(
+            &vp_core::Session::new_tcp("t".into(), None, dst1.clone()),
+            &dst1,
+        ),
+    )
+    .await;
+    if let Ok(Ok(mut stream)) = removed {
+        let _ = stream.write_all(b"x").await;
+        let mut rbuf = [0u8; 16];
+        let rr =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut rbuf)).await;
+        assert!(
+            matches!(rr, Err(_) | Ok(Ok(0)) | Ok(Err(_))),
+            "热重载移除的用户 test1 不应继续放行: {rr:?}"
+        );
+    }
+
+    let mut s2b = mk_out("secret-2")
+        .connect_stream(
+            &vp_core::Session::new_tcp("t".into(), None, dst2.clone()),
+            &dst2,
+        )
+        .await
+        .unwrap();
+    s2b.write_all(b"ok").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), s2b.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"HIT_UP2");
+
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
+}
+
+#[test]
+fn diff_restart_required_distinguishes_dynamic_and_static_listener_changes() {
+    let base_yaml = "
+listeners:
+  - name: anytls-in
+    type: anytls
+    port: 7805
+    users: [\"p1\"]
+  - name: mieru-in
+    type: mieru
+    port: 8805
+    users: [\"u1:p1\"]
+rules:
+  - MATCH,DIRECT
+";
+    let dynamic_users_yaml = "
+listeners:
+  - name: anytls-in
+    type: anytls
+    port: 7805
+    users: [\"p1\", \"p2\"]
+  - name: mieru-in
+    type: mieru
+    port: 8805
+    users: [\"u1:p1\"]
+rules:
+  - MATCH,DIRECT
+";
+    let static_users_yaml = "
+listeners:
+  - name: anytls-in
+    type: anytls
+    port: 7805
+    users: [\"p1\"]
+  - name: mieru-in
+    type: mieru
+    port: 8805
+    users: [\"u1:p1\", \"u2:p2\"]
+rules:
+  - MATCH,DIRECT
+";
+    let base = vp_config::parse(base_yaml, Format::Yaml).unwrap();
+    let dyn_u = vp_config::parse(dynamic_users_yaml, Format::Yaml).unwrap();
+    let stat_u = vp_config::parse(static_users_yaml, Format::Yaml).unwrap();
+    assert!(diff_restart_required_fields(&base, &dyn_u).is_empty());
+    assert_eq!(
+        diff_restart_required_fields(&base, &stat_u),
+        vec!["listeners".to_string()]
+    );
+}

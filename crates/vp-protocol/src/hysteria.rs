@@ -1147,10 +1147,12 @@ impl Hysteria1Inbound {
                 matched_account = Some(acc);
             }
         }
-        if matched_account.is_none()
-            && !self.passwords.is_empty()
-            && !self.passwords.contains(&got_auth)
-        {
+        let auth_ok = if self.user_manager.is_some() {
+            matched_account.is_some()
+        } else {
+            !self.passwords.is_empty() && self.passwords.contains(&got_auth)
+        };
+        if !auth_ok {
             Self::send_server_hello(&mut ctl_send, false, 0, 0, "auth failed").await;
             return Err(Error::Proto("hy1 认证失败"));
         }

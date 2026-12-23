@@ -200,6 +200,8 @@ async fn wire_task(
         let _ = udp.send(&pkt).await;
     }
 
+    let mut last_reinit: Option<std::time::Instant> = None;
+
     loop {
         tokio::select! {
             r = udp.recv(&mut udp_buf) => {
@@ -233,7 +235,32 @@ async fn wire_task(
                                     }
                                     TunnResult::Done => break,
                                     TunnResult::Err(e) => {
-                                        warn!("wireguard decapsulate (len={n}, msg_type={pkt_type}): {e:?}");
+                                        let r_idx = if n >= 8 {
+                                            u32::from_le_bytes(udp_buf[4..8].try_into().unwrap_or([0; 4]))
+                                        } else {
+                                            0
+                                        };
+                                        warn!(
+                                            "wireguard decapsulate (len={n}, msg_type={pkt_type}, receiver_idx={r_idx}): {e:?}"
+                                        );
+                                        if matches!(
+                                            e,
+                                            boringtun::noise::errors::WireGuardError::NoCurrentSession
+                                        ) && last_reinit.is_none_or(|t| {
+                                            t.elapsed() >= std::time::Duration::from_secs(1)
+                                        }) {
+                                            let mut reinit_buf = [0u8; 148];
+                                            if let TunnResult::WriteToNetwork(pkt) =
+                                                tunn.format_handshake_initiation(&mut reinit_buf, false)
+                                            {
+                                                debug!(
+                                                    "wireguard NoCurrentSession 触发快速重握手 {}B",
+                                                    pkt.len()
+                                                );
+                                                to_net.push(pkt.to_vec());
+                                                last_reinit = Some(std::time::Instant::now());
+                                            }
+                                        }
                                         break;
                                     }
                                 }
@@ -315,7 +342,9 @@ async fn flush_encapsulate_tx(
         to_send
     };
     for p in to_send {
-        let _ = udp.send(&p).await;
+        if let Err(e) = udp.send(&p).await {
+            warn!("wireguard udp send {}B: {e}", p.len());
+        }
     }
 }
 
@@ -626,10 +655,10 @@ mod tests {
         let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
             if let Some(v4) = tun_v4 {
-                let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(v4.into(), 24)));
+                let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(v4, 24)));
             }
             if let Some(v6) = tun_v6 {
-                let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6.into(), 64)));
+                let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(v6, 64)));
             }
         });
         let mut sockets = SocketSet::new(vec![]);
@@ -980,5 +1009,83 @@ mod tests {
         .unwrap();
         let addr_v4 = out_v4.resolve(&localhost).await.expect("localhost ipv4");
         assert!(addr_v4.is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn dual_wireguard_tunnels_operate_independently() {
+        init_log();
+        let spawn_wg = || async {
+            let (server_priv, _, _, server_pub_b64) = gen_keypair();
+            let (_, client_pub, client_priv_b64, _) = gen_keypair();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server_port = udp.local_addr().unwrap().port();
+            let index = WG_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let server_pub = PublicKey::from(&StaticSecret::from(server_priv));
+            let rate_limiter = Arc::new(boringtun::noise::rate_limiter::RateLimiter::new(
+                &server_pub,
+                1024,
+            ));
+            let server_tunn = ServerTunn::new(
+                StaticSecret::from(server_priv),
+                PublicKey::from(client_pub),
+                None,
+                None,
+                index,
+                Some(rate_limiter),
+            )
+            .unwrap();
+            tokio::spawn(wg_server_task(udp, server_tunn, Some(SERVER_TUN_IP), None));
+            let cfg = WgCfg {
+                server: "127.0.0.1".into(),
+                port: server_port,
+                private_key: client_priv_b64,
+                public_key: server_pub_b64,
+                pre_shared_key: None,
+                persistent_keepalive: None,
+                ip: Some(CLIENT_TUN_IP.to_string()),
+                ipv6: None,
+                udp: true,
+                mtu: None,
+            };
+            (server_port, cfg)
+        };
+
+        let (p1, cfg1) = spawn_wg().await;
+        let (p2, cfg2) = spawn_wg().await;
+        assert_ne!(p1, p2);
+
+        let wg1 = WgOutbound::new_named("wg-1", &cfg1, Arc::new(Resolver::system())).unwrap();
+        let wg2 = WgOutbound::new_named("wg-2", &cfg2, Arc::new(Resolver::system())).unwrap();
+        let dst = DstAddr::ip(SERVER_TUN_IP.into(), ECHO_PORT);
+
+        let mut s1 = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wg1.connect_stream(&Session::new_tcp("t".into(), None, dst.clone()), &dst),
+        )
+        .await
+        .unwrap()
+        .expect("wg1 建连应成功");
+        let mut s2 = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wg2.connect_stream(&Session::new_tcp("t".into(), None, dst.clone()), &dst),
+        )
+        .await
+        .unwrap()
+        .expect("wg2 建连应成功");
+
+        s1.write_all(b"via-wg-1").await.unwrap();
+        s2.write_all(b"via-wg-2").await.unwrap();
+        let mut b1 = [0u8; 8];
+        let mut b2 = [0u8; 8];
+        tokio::time::timeout(std::time::Duration::from_secs(5), s1.read_exact(&mut b1))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), s2.read_exact(&mut b2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&b1, b"via-wg-1");
+        assert_eq!(&b2, b"via-wg-2");
     }
 }

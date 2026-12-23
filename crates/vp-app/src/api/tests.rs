@@ -682,6 +682,69 @@ rule-providers:
     let _ = app;
 }
 
+#[tokio::test]
+async fn configs_put_ephemeral_staging_preserves_main_path_and_supports_payload() {
+    let dir = std::env::temp_dir().join(format!("vpcore_staging_put_{}", vp_common::now_millis()));
+    let _ = std::fs::create_dir_all(&dir);
+    let main_cfg_path = dir.join("config.yaml");
+    let ctl_port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let initial = format!(
+        "mixed-port: 0\nexternal-controller: 127.0.0.1:{ctl_port}\nproxies: []\nrules: ['MATCH,DIRECT']\n"
+    );
+    std::fs::write(&main_cfg_path, &initial).unwrap();
+
+    let app = App::start_from_file(&main_cfg_path, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let staged_path = dir.join(format!(".switch-{}.yaml", vp_common::now_millis()));
+    let updated = format!(
+        "mixed-port: 0\nexternal-controller: 127.0.0.1:{ctl_port}\nproxies: []\nrules: ['DOMAIN,reloaded.example,REJECT','MATCH,DIRECT']\n"
+    );
+    std::fs::write(&staged_path, &updated).unwrap();
+
+    let body = serde_json::json!({
+        "path": staged_path.to_string_lossy(),
+        "payload": updated,
+    })
+    .to_string();
+    let req = format!(
+        "PUT /configs?force=true HTTP/1.1\r\nHost: 127.0.0.1:{ctl_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", ctl_port))
+        .await
+        .unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).await.unwrap();
+    let (status, _) = parse_http(&resp);
+    assert_eq!(status, 204);
+
+    // 模拟宿主将 .switch-*.yaml 原子重命名为 config.yaml
+    let _ = std::fs::remove_file(&staged_path);
+    std::fs::write(&main_cfg_path, &updated).unwrap();
+
+    let persisted = app
+        .config_meta
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .path
+        .clone();
+    assert_eq!(persisted, Some(main_cfg_path.clone()));
+
+    // 文件监听器随后的 app.reload() 必须能继续读取 config.yaml 而不是已删除的 .switch-*
+    app.reload().await.expect("后续 reload 应成功读取主配置");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = app;
+}
+
 fn parse_http(buf: &[u8]) -> (u16, String) {
     let text = String::from_utf8_lossy(buf);
     let status: u16 = text

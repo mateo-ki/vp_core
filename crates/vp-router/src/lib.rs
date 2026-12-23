@@ -409,27 +409,28 @@ impl RouterTrait for Router {
             ),
             Mode::Global => (self.global_outbound.clone(), None),
             Mode::Rule => {
-                if let Some(host_str) = sess.dst.host.as_domain() {
-                    if vp_core::adaptive::is_blocked(host_str) {
-                        if let Some(fallback) = self.fallback_proxy_outbound() {
-                            let via = self.resolve_via(&fallback, sess);
-                            tracing::debug!(
-                                "Router::pick: 目标 {} 命中自适应临时阻断缓存，直接切至代理 {}",
-                                host_str,
-                                fallback.name()
-                            );
-                            return Resolution {
-                                outbound: fallback,
-                                via,
-                                rule: Some(RuleHit {
-                                    rule: RULE_ADAPTIVE_LRU.into(),
-                                    target: GROUP_PROXY.into(),
-                                }),
-                            };
+                if !self.rules.uses_session_state() {
+                    if let Some(host_str) = sess.dst.host.as_domain() {
+                        if vp_core::adaptive::is_blocked(host_str) {
+                            if let Some(fallback) = self.fallback_proxy_outbound() {
+                                let via = self.resolve_via(&fallback, sess);
+                                tracing::debug!(
+                                    "Router::pick: 目标 {} 命中自适应临时阻断缓存，直接切至代理 {}",
+                                    host_str,
+                                    fallback.name()
+                                );
+                                return Resolution {
+                                    outbound: fallback,
+                                    via,
+                                    rule: Some(RuleHit {
+                                        rule: RULE_ADAPTIVE_LRU.into(),
+                                        target: GROUP_PROXY.into(),
+                                    }),
+                                };
+                            }
                         }
                     }
                 }
-
                 let dst_ip = match &sess.dst.host {
                     vp_common::Host::Ip(ip) => Some(*ip),
                     vp_common::Host::Domain(_) => None,
@@ -514,6 +515,28 @@ impl RouterTrait for Router {
                                 };
                             }
                         };
+                        if ob.name() == OUTBOUND_DIRECT {
+                            if let Some(host_str) = sess.dst.host.as_domain() {
+                                if vp_core::adaptive::is_blocked(host_str) {
+                                    if let Some(fallback) = self.fallback_proxy_outbound() {
+                                        let via = self.resolve_via(&fallback, sess);
+                                        tracing::debug!(
+                                            "Router::pick: DIRECT 目标 {} 命中自适应临时阻断缓存，切至代理 {}",
+                                            host_str,
+                                            fallback.name()
+                                        );
+                                        return Resolution {
+                                            outbound: fallback,
+                                            via,
+                                            rule: Some(RuleHit {
+                                                rule: RULE_ADAPTIVE_LRU.into(),
+                                                target: GROUP_PROXY.into(),
+                                            }),
+                                        };
+                                    }
+                                }
+                            }
+                        }
                         if self.route_cache_enabled {
                             self.route_cache_store(cache_key, ob.clone(), Some((target, rule_str)));
                         }
@@ -521,6 +544,28 @@ impl RouterTrait for Router {
                     }
                     None => {
                         debug!("无规则命中，回落 DIRECT: {}", sess.dst);
+                        if self.global_outbound.name() == OUTBOUND_DIRECT {
+                            if let Some(host_str) = sess.dst.host.as_domain() {
+                                if vp_core::adaptive::is_blocked(host_str) {
+                                    if let Some(fallback) = self.fallback_proxy_outbound() {
+                                        let via = self.resolve_via(&fallback, sess);
+                                        tracing::debug!(
+                                            "Router::pick: 默认 DIRECT 目标 {} 命中自适应临时阻断缓存，切至代理 {}",
+                                            host_str,
+                                            fallback.name()
+                                        );
+                                        return Resolution {
+                                            outbound: fallback,
+                                            via,
+                                            rule: Some(RuleHit {
+                                                rule: RULE_ADAPTIVE_LRU.into(),
+                                                target: GROUP_PROXY.into(),
+                                            }),
+                                        };
+                                    }
+                                }
+                            }
+                        }
                         if self.route_cache_enabled {
                             self.route_cache_store(cache_key, self.global_outbound.clone(), None);
                         }
@@ -586,25 +631,28 @@ impl RouterTrait for Router {
                 .unwrap_or(self.global_outbound.clone()),
             Mode::Global => self.global_outbound.clone(),
             Mode::Rule => {
-                let mut found_outbound = None;
-                if let Some(host_str) = sess.dst.host.as_domain() {
-                    if vp_core::adaptive::is_blocked(host_str) {
-                        adaptive_blocked = true;
-                        if let Some(fallback) = self.fallback_proxy_outbound() {
-                            rule_match.matched = Some(RuleHitDetail {
-                                index: 0,
-                                rule_type: "ADAPTIVE-LRU".into(),
-                                payload: host_str.to_string(),
-                                target: GROUP_PROXY.into(),
-                                raw: RULE_ADAPTIVE_LRU.into(),
-                                no_resolve: false,
-                            });
-                            found_outbound = Some(fallback);
+                let mut adaptive_preempt = None;
+                if !self.rules.uses_session_state() {
+                    if let Some(host_str) = sess.dst.host.as_domain() {
+                        if vp_core::adaptive::is_blocked(host_str) {
+                            if let Some(fallback) = self.fallback_proxy_outbound() {
+                                adaptive_blocked = true;
+                                rule_match.matched = Some(RuleHitDetail {
+                                    index: 0,
+                                    rule_type: "ADAPTIVE-LRU".into(),
+                                    payload: host_str.to_string(),
+                                    target: GROUP_PROXY.into(),
+                                    raw: RULE_ADAPTIVE_LRU.into(),
+                                    no_resolve: false,
+                                });
+                                adaptive_preempt = Some(fallback);
+                            }
                         }
                     }
                 }
-
-                if found_outbound.is_none() {
+                if let Some(fallback) = adaptive_preempt {
+                    fallback
+                } else {
                     let dst_ip = match &sess.dst.host {
                         vp_common::Host::Ip(ip) => Some(*ip),
                         vp_common::Host::Domain(_) => None,
@@ -687,25 +735,40 @@ impl RouterTrait for Router {
                     rule_match.evaluated_count = evaluated;
                     rule_match.elapsed_us = t_rules.elapsed().as_micros() as u64;
 
-                    match matched_info {
+                    let mut found_outbound = match matched_info {
                         Some((target, hit_detail)) => {
                             rule_match.matched = Some(hit_detail);
-                            let ob = match self.outbounds.get(&target).cloned() {
+                            match self.outbounds.get(&target).cloned() {
                                 Some(ob) => ob,
                                 None => self
                                     .outbounds
                                     .get("REJECT")
                                     .cloned()
                                     .unwrap_or(self.global_outbound.clone()),
-                            };
-                            found_outbound = Some(ob);
+                            }
                         }
-                        None => {
-                            found_outbound = Some(self.global_outbound.clone());
+                        None => self.global_outbound.clone(),
+                    };
+                    if found_outbound.name() == OUTBOUND_DIRECT {
+                        if let Some(host_str) = sess.dst.host.as_domain() {
+                            if vp_core::adaptive::is_blocked(host_str) {
+                                if let Some(fallback) = self.fallback_proxy_outbound() {
+                                    adaptive_blocked = true;
+                                    rule_match.matched = Some(RuleHitDetail {
+                                        index: 0,
+                                        rule_type: "ADAPTIVE-LRU".into(),
+                                        payload: host_str.to_string(),
+                                        target: GROUP_PROXY.into(),
+                                        raw: RULE_ADAPTIVE_LRU.into(),
+                                        no_resolve: false,
+                                    });
+                                    found_outbound = fallback;
+                                }
+                            }
                         }
                     }
+                    found_outbound
                 }
-                found_outbound.unwrap_or(self.global_outbound.clone())
             }
         };
 
@@ -1087,5 +1150,64 @@ mod tests {
 
         assert_eq!(&*r.pick(&sess_alice).await.via, "P1");
         assert_eq!(&*r.pick(&sess_bob).await.via, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn adaptive_block_does_not_override_explicit_in_user_rule() {
+        let mut outbounds: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+        for name in ["WG1", "WG2", "DIRECT", "REJECT"] {
+            outbounds.insert(
+                name.into(),
+                Arc::new(CountingOutbound {
+                    name: name.into(),
+                    connects: AtomicUsize::new(0),
+                }),
+            );
+        }
+        let proxy_group =
+            GroupSpec::new("PROXY", GroupType::Select, vec!["WG1".into(), "WG2".into()]);
+        let rules = vp_rule::compile(
+            &[
+                "IN-USER,alice,WG1".to_string(),
+                "IN-USER,bob,WG2".to_string(),
+                "MATCH,DIRECT".to_string(),
+            ],
+            &vp_rule::CompileEnv {
+                is_known_target: &|_| true,
+                geosite: &None,
+                #[cfg(feature = "geoip")]
+                geoip: &None,
+                #[cfg(feature = "geoip")]
+                asn: &None,
+                providers: &HashMap::new(),
+                sub_rules: &HashMap::new(),
+            },
+        )
+        .unwrap();
+
+        let r = Router::build(RouterSpec {
+            outbounds,
+            groups: vec![proxy_group],
+            dialers: HashMap::new(),
+            rules,
+            mode: Mode::Rule,
+            dns: Arc::new(Resolver::system()),
+            ipv6: false,
+            start_health_checks: false,
+        })
+        .unwrap();
+
+        let blocked_domain = "adaptive-isolation-test.example";
+        vp_core::adaptive::record_block(blocked_domain);
+        let dst = DstAddr::new(blocked_domain, 443);
+
+        let alice =
+            Session::new_tcp("anytls-in".into(), None, dst.clone()).with_inbound_user("alice");
+        let bob = Session::new_tcp("anytls-in".into(), None, dst.clone()).with_inbound_user("bob");
+        let anon = Session::new_tcp("anytls-in".into(), None, dst);
+
+        assert_eq!(&*r.pick(&alice).await.via, "WG1");
+        assert_eq!(&*r.pick(&bob).await.via, "WG2");
+        assert_eq!(&*r.pick(&anon).await.via, "WG1");
     }
 }

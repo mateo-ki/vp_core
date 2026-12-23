@@ -575,7 +575,7 @@ use vp_common::{Error, Host, Result};
 
 pub use wire::QType;
 
-const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_CAP: usize = 4096;
 const MIN_TTL: u32 = 30;
 /// 负缓存（权威 NXDOMAIN）存活时长：防不存在域名反复穿透打上游
@@ -704,6 +704,7 @@ struct QueryCtx {
     bootstrap: Vec<SocketAddr>,
     respect_rules: bool,
     dialer: Option<(u64, DnsDialFn)>,
+    in_dial: bool,
 }
 
 impl QueryCtx {
@@ -712,6 +713,7 @@ impl QueryCtx {
             bootstrap: bootstrap.to_vec(),
             respect_rules: false,
             dialer: None,
+            in_dial: false,
         }
     }
 }
@@ -828,6 +830,7 @@ impl Resolver {
             bootstrap: self.bootstrap_servers.clone(),
             respect_rules: self.respect_rules,
             dialer: self.dialer.get().cloned(),
+            in_dial: in_dns_dial(),
         }
     }
 
@@ -1016,6 +1019,7 @@ impl Resolver {
                 },
                 respect_rules: self.respect_rules || p.respect_rules,
                 dialer: self.dialer.get().cloned().or_else(|| p.dialer.clone()),
+                in_dial: in_dns_dial() || p.in_dial,
             },
             None => self.query_ctx(),
         };
@@ -1427,25 +1431,57 @@ impl Resolver {
         }
 
         // 并发查询全部上游，取各上游答案的并集（保持配置顺序去重）。
+        // 显式透传 IN_DNS_DIAL：tokio::task_local! 不会跨 JoinSet::spawn 自动继承，
+        // 若丢失会导致多上游场景下（如 nameserver-policy 含域名 DoH + WireGuard 本地解析）触发指数级递归拨号风暴。
+        let in_dial = in_dns_dial() || ctx.in_dial;
         let mut set = tokio::task::JoinSet::new();
         for (idx, server) in servers.iter().enumerate() {
             let server = server.clone();
             let domain = domain.to_string();
             let ctx = ctx.clone();
-            set.spawn(async move { (idx, query_server(&server, &domain, qtype, &ctx).await) });
+            set.spawn(async move {
+                let fut = query_server(&server, &domain, qtype, &ctx);
+                let res = if in_dial {
+                    IN_DNS_DIAL.scope(true, fut).await
+                } else {
+                    fut.await
+                };
+                (idx, res)
+            });
         }
 
         let mut merged: Vec<(usize, Resolved)> = Vec::new();
         let mut last_err = None;
-        while let Some(res) = set.join_next().await {
+        let mut hedge_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next_res = match hedge_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        res = set.join_next() => res,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                    }
+                }
+                None => set.join_next().await,
+            };
+            let Some(res) = next_res else {
+                break;
+            };
             match res {
-                Ok((idx, Ok(r))) if !r.ips.is_empty() => merged.push((idx, r)),
+                Ok((idx, Ok(r))) if !r.ips.is_empty() => {
+                    if merged.is_empty() {
+                        hedge_deadline = Some(
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(150),
+                        );
+                    }
+                    merged.push((idx, r));
+                }
                 Ok((_, Ok(r))) if r.nxdomain => last_err = Some(Error::DnsCode(3)),
                 Ok((_, Ok(_))) => last_err = Some(Error::DnsCode(0)),
                 Ok((_, Err(e))) => last_err = Some(e),
                 Err(e) => last_err = Some(Error::Dns(format!("DNS 任务失败: {e}"))),
             }
         }
+        set.abort_all();
         if merged.is_empty() {
             return Err(last_err.unwrap_or_else(|| Error::Dns("全部 DNS 服务器查询失败".into())));
         }
@@ -1601,6 +1637,14 @@ async fn resolve_bootstrap(
             }
         }
     }
+    for bs in bootstrap_servers {
+        if let Ok(msg) = query_udp(*bs, host, QType::Aaaa).await {
+            let ips = wire::extract_ips(&msg, QType::Aaaa.code());
+            if let Some((ip, _)) = ips.first() {
+                return Ok(SocketAddr::new(*ip, port));
+            }
+        }
+    }
     let h = host.to_string();
     let mut addrs = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
@@ -1616,8 +1660,25 @@ async fn resolve_bootstrap(
     Err(Error::Dns(format!("无法解析上游服务器域名: {host}")))
 }
 
-/// "host:port" → (host, port)；无端口用 default
+/// "host:port" → (host, port)；无端口用 default（兼容 `[::1]` / `[::1]:443` 与裸 IPv6 字面量）
 fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let (ip_str, after) = rest.split_once(']')?;
+        if ip_str.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((ip_str.to_string(), default_port));
+        }
+        let port_str = after.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some((ip_str.to_string(), port_str.parse().ok()?));
+    }
+    if s.parse::<IpAddr>().is_ok() {
+        return Some((s.to_string(), default_port));
+    }
     match s.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
             Some((h.to_string(), p.parse().ok()?))
@@ -1849,8 +1910,14 @@ async fn query_udp(addr: SocketAddr, domain: &str, qtype: QType) -> Result<wire:
 /// 根据 `respect-rules` 与 `#detour` 决定直连物理网卡还是经由路由器出站拨号。
 /// 返回 `(底层字节流, ServerName 回退 IP)`；显式 `#detour` 的域名上游交由远端出站解析。
 async fn dial_dns_tcp(server: &ServerAddr, ctx: &QueryCtx) -> Result<(BoxedDnsStream, IpAddr)> {
+    let in_dial = in_dns_dial() || ctx.in_dial;
+    if in_dial && server.detour.is_some() {
+        return Err(Error::Dns(
+            "DNS 拨号重入：跳过需经代理的 #detour 上游".into(),
+        ));
+    }
     let use_dialer =
-        !in_dns_dial() && ctx.dialer.is_some() && (server.detour.is_some() || ctx.respect_rules);
+        !in_dial && ctx.dialer.is_some() && (server.detour.is_some() || ctx.respect_rules);
     if use_dialer {
         if let Some((_, ref dial)) = ctx.dialer {
             if server.detour.is_some()
@@ -1881,7 +1948,7 @@ async fn dial_dns_tcp(server: &ServerAddr, ctx: &QueryCtx) -> Result<(BoxedDnsSt
 }
 
 fn pool_dial_tag(server: &ServerAddr, ctx: &QueryCtx) -> String {
-    if !in_dns_dial() && (server.detour.is_some() || ctx.respect_rules) {
+    if !(in_dns_dial() || ctx.in_dial) && (server.detour.is_some() || ctx.respect_rules) {
         if let Some((dialer_id, _)) = &ctx.dialer {
             return match &server.detour {
                 Some(d) => format!("d{dialer_id}:{d}"),
@@ -2154,6 +2221,19 @@ async fn dial_doh(server: &ServerAddr, ctx: &QueryCtx) -> Result<DnsTlsStream> {
     with_timeout(connector.connect(sni, stream)).await
 }
 
+fn format_http_host_header(host: &str, port: u16) -> String {
+    let bracketed = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == 443 {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    }
+}
+
 /// 在已建立的 DoH 连接上执行单次 HTTP/1.1 查询。
 /// 返回 (DNS 消息, 连接是否可复用)；服务端声明 Connection: close 时不可复用。
 async fn doh_query_on(
@@ -2166,11 +2246,7 @@ async fn doh_query_on(
 
     let id = query_id();
     let q = wire::build_query(id, domain, qtype);
-    let host_header = if server.port == 443 {
-        server.host.clone()
-    } else {
-        format!("{}:{}", server.host, server.port)
-    };
+    let host_header = format_http_host_header(&server.host, server.port);
     // keep-alive 请求：连接查询后归还连接池复用
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
@@ -2719,6 +2795,27 @@ mod tests {
         assert_eq!(s3.detour.as_deref(), Some("CustomGroup"));
         assert!(s3.skip_verify);
         assert_eq!(s3.proto, Proto::Tls);
+
+        let s4 = parse_server("https://[2606:4700:4700::1111]/dns-query#PROXY").unwrap();
+        assert_eq!(s4.host, "2606:4700:4700::1111");
+        assert_eq!(s4.port, 443);
+        assert_eq!(
+            s4.addr.map(|a| a.to_string()),
+            Some("[2606:4700:4700::1111]:443".into())
+        );
+        assert_eq!(s4.detour.as_deref(), Some("PROXY"));
+        assert_eq!(
+            format_http_host_header(&s4.host, s4.port),
+            "[2606:4700:4700::1111]"
+        );
+
+        let s5 = parse_server("https://[2001:4860:4860::8888]:8443/dns-query").unwrap();
+        assert_eq!(s5.host, "2001:4860:4860::8888");
+        assert_eq!(s5.port, 8443);
+        assert_eq!(
+            format_http_host_header(&s5.host, s5.port),
+            "[2001:4860:4860::8888]:8443"
+        );
     }
 
     #[tokio::test]
@@ -2845,5 +2942,126 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn joinset_multi_server_preserves_in_dns_dial_reentrancy_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = Arc::new(TlsAcceptor::from(Arc::new(config)));
+
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_ref = calls.clone();
+
+        let mut policy_map = std::collections::HashMap::new();
+        policy_map.insert(
+            "*.loop-test.example".into(),
+            serde_yaml::Value::Sequence(vec![
+                serde_yaml::Value::String("https://127.0.0.1:443/dns-query#PROXY#insecure".into()),
+                serde_yaml::Value::String(
+                    "https://doh.loop-test.example/dns-query#PROXY#insecure".into(),
+                ),
+            ]),
+        );
+        let policies = compile_nameserver_policy(&policy_map, None);
+        let resolver = Arc::new(
+            Resolver::build(
+                vec!["https://127.0.0.1:443/dns-query#PROXY#insecure".into()],
+                Vec::new(),
+                policies,
+                None,
+            )
+            .with_respect_rules(true),
+        );
+
+        let resolver_weak = Arc::downgrade(&resolver);
+        let dialer: DnsDialFn = Arc::new(move |dst, _detour| {
+            let calls = calls_ref.clone();
+            let acceptor = acceptor.clone();
+            let resolver_weak = resolver_weak.clone();
+            Box::pin(async move {
+                assert!(in_dns_dial());
+                let count = {
+                    let mut g = calls.lock().unwrap();
+                    g.push(dst.to_string());
+                    g.len()
+                };
+                if count > 8 {
+                    return Err(Error::Dns("dialer reentered too many times".into()));
+                }
+                // Simulate WireGuard outbound resolving domain DoH server via multi-server policy
+                if !dst.host.to_string().contains("127.0.0.1") {
+                    if let Some(r) = resolver_weak.upgrade() {
+                        let _ = r.resolve_domain(&dst.host.to_string(), false).await;
+                    }
+                    return Err(Error::Dns("no direct route for domain DoH".into()));
+                }
+                let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(server_end).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    loop {
+                        match tls.read(&mut b).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        buf.push(b[0]);
+                        if buf.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let clen: usize = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim() == "content-length")
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut query = vec![0u8; clen];
+                    if tls.read_exact(&mut query).await.is_err() {
+                        return;
+                    }
+                    let mut resp_msg = Vec::new();
+                    resp_msg.extend_from_slice(&query[..2]);
+                    resp_msg.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                    resp_msg.extend_from_slice(&query[12..]);
+                    resp_msg.extend_from_slice(&[
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+                    ]);
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_msg.len()
+                    );
+                    let _ = tls.write_all(http.as_bytes()).await;
+                    let _ = tls.write_all(&resp_msg).await;
+                    let _ = tls.flush().await;
+                });
+                Ok(Box::new(client_end) as BoxedDnsStream)
+            })
+        });
+        resolver.set_dialer(dialer);
+
+        let ips = resolver
+            .resolve_domain("app.loop-test.example", false)
+            .await
+            .unwrap();
+        assert_eq!(ips.as_slice(), &[IpAddr::from([93, 184, 216, 34])]);
+
+        // Without IN_DNS_DIAL propagation across JoinSet::spawn, `doh.loop-test.example`
+        // would recursively dial `127.0.0.1:443` and `doh.loop-test.example:443` exponentially.
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "unexpected dialer storm: {recorded:?}");
     }
 }

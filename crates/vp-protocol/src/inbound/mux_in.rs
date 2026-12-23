@@ -142,6 +142,7 @@ impl TlsMuxInbound {
             if let Some(u) = mgr.get_user_by_uuid(uuid) {
                 return (true, Some(u));
             }
+            return (false, None);
         }
         if let Some(u) = self.vless_users_by_uuid.get(uuid) {
             return (true, Some(u.clone()));
@@ -152,9 +153,11 @@ impl TlsMuxInbound {
     /// 匹配 Trojan 用户
     fn match_trojan_user(&self, hex: &str) -> (bool, Option<Arc<UserAccount>>) {
         if let Some(mgr) = &self.user_mgr {
-            if let Some(u) = mgr.get_user_by_trojan_hex(hex) {
+            let hex_lower = hex.to_ascii_lowercase();
+            if let Some(u) = mgr.get_user_by_trojan_hex(&hex_lower) {
                 return (true, Some(u));
             }
+            return (false, None);
         }
         if let Some(u) = self.trojan_users_by_hex.get(hex) {
             return (true, Some(u.clone()));

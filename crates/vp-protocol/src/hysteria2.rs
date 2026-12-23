@@ -1567,7 +1567,12 @@ impl Hysteria2Inbound {
             }
         }
 
-        if path != "/auth" || (matched_account.is_none() && !self.passwords.contains(&got)) {
+        let auth_ok = if self.user_manager.is_some() {
+            matched_account.is_some()
+        } else {
+            self.passwords.contains(&got)
+        };
+        if path != "/auth" || !auth_ok {
             let _ = crate::h3_min::write_response_headers(&mut send, &[(":status", "404")]).await;
             let _ = send.finish();
             if path == "/auth" {

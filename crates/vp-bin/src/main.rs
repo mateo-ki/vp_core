@@ -1035,7 +1035,19 @@ async fn async_main() {
                         Some(_) = hup.recv() => {
                             match app.reload().await {
                                 Ok(()) => {
-                                    tracing::info!("✓ SIGHUP：配置已平滑热重载");
+                                    let pending = app
+                                        .restart_required_fields
+                                        .read()
+                                        .unwrap()
+                                        .clone();
+                                    if pending.is_empty() {
+                                        tracing::info!("✓ SIGHUP：配置已平滑热重载");
+                                    } else {
+                                        tracing::warn!(
+                                            "⚠ SIGHUP 已部分热重载，以下字段需重启内核才能生效: {:?}",
+                                            pending
+                                        );
+                                    }
                                     trim_working_set();
                                 }
                                 Err(e) => tracing::error!("✗ SIGHUP：热重载失败（保留旧配置）: {e}"),
@@ -1052,7 +1064,19 @@ async fn async_main() {
                                     last_mtime = Some(m);
                                     match app.reload().await {
                                         Ok(()) => {
-                                            tracing::info!("✓ 配置文件变动，已平滑热重载");
+                                            let pending = app
+                                                .restart_required_fields
+                                                .read()
+                                                .unwrap()
+                                                .clone();
+                                            if pending.is_empty() {
+                                                tracing::info!("✓ 配置文件变动，已平滑热重载");
+                                            } else {
+                                                tracing::warn!(
+                                                    "⚠ 配置文件变动已部分热重载，以下字段需重启内核才能生效: {:?}",
+                                                    pending
+                                                );
+                                            }
                                             trim_working_set();
                                         }
                                         Err(e) => tracing::error!("✗ 配置文件变动，热重载失败（保留旧配置）: {e}"),
@@ -1083,7 +1107,19 @@ async fn async_main() {
                                     last_mtime = Some(m);
                                     match app.reload().await {
                                         Ok(()) => {
-                                            tracing::info!("✓ 配置文件变动，已平滑热重载");
+                                            let pending = app
+                                                .restart_required_fields
+                                                .read()
+                                                .unwrap()
+                                                .clone();
+                                            if pending.is_empty() {
+                                                tracing::info!("✓ 配置文件变动，已平滑热重载");
+                                            } else {
+                                                tracing::warn!(
+                                                    "⚠ 配置文件变动已部分热重载，以下字段需重启内核才能生效: {:?}",
+                                                    pending
+                                                );
+                                            }
                                             trim_working_set();
                                         }
                                         Err(e) => tracing::error!("✗ 配置文件变动，热重载失败（保留旧配置）: {e}"),

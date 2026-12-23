@@ -774,6 +774,7 @@ impl App {
             stats: &self.stats,
             conns: &self.conns,
             dns_handle: &self.dns_handle,
+            user_manager: &self.user_manager,
             restart_required_fields: &self.restart_required_fields,
             background_tasks: &self.background_tasks,
         };
@@ -797,6 +798,7 @@ impl App {
             stats: &self.stats,
             conns: &self.conns,
             dns_handle: &self.dns_handle,
+            user_manager: &self.user_manager,
             restart_required_fields: &self.restart_required_fields,
             background_tasks: &self.background_tasks,
         };
@@ -813,9 +815,171 @@ pub(crate) struct ReloadTarget<'a> {
     pub stats: &'a Arc<Stats>,
     pub conns: &'a Arc<ConnTable>,
     pub dns_handle: &'a Arc<vp_dns::DnsRuntimeHandle>,
+    pub user_manager: &'a Arc<vp_core::UserManager>,
     pub restart_required_fields: &'a Arc<RwLock<Vec<String>>>,
     /// 规则刷新任务登记处：热重载换配置时旧的一代必须停掉
     pub background_tasks: &'a BackgroundTasks,
+}
+
+fn is_dynamic_user_listener_kind(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "trojan"
+            | "vmess"
+            | "vless"
+            | "anytls"
+            | "ss"
+            | "hy"
+            | "hysteria"
+            | "hysteria1"
+            | "hy2"
+            | "hysteria2"
+            | "mux"
+            | "multiplex"
+            | "tls-mux"
+    )
+}
+
+fn listener_non_user_fields_equal(a: &vp_config::ListenerCfg, b: &vp_config::ListenerCfg) -> bool {
+    a.name == b.name
+        && a.kind == b.kind
+        && a.port == b.port
+        && a.listen == b.listen
+        && a.fallback == b.fallback
+        && a.cipher == b.cipher
+        && a.cert == b.cert
+        && a.key == b.key
+        && a.shadow_tls == b.shadow_tls
+        && a.reality == b.reality
+        && a.sni_routes == b.sni_routes
+        && a.obfs == b.obfs
+        && a.obfs_password == b.obfs_password
+        && a.ports == b.ports
+        && a.allow_geoip == b.allow_geoip
+        && a.block_geoip == b.block_geoip
+        && a.allow_asn == b.allow_asn
+        && a.block_asn == b.block_asn
+        && a.knock == b.knock
+        && a.protocol == b.protocol
+        && a.alpn == b.alpn
+        && a.rrl == b.rrl
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesiredUserSpec {
+    username: String,
+    secret: String,
+    quota_bytes: Option<u64>,
+    rate_limit_up: Option<u32>,
+    rate_limit_down: Option<u32>,
+    brutal_mbps: Option<u32>,
+}
+
+fn collect_dynamic_listener_users(listeners: &[vp_config::ListenerCfg]) -> Vec<DesiredUserSpec> {
+    let mut specs = Vec::new();
+    let mut seen_secrets = std::collections::HashSet::new();
+    for l in listeners {
+        if !is_dynamic_user_listener_kind(&l.kind) {
+            continue;
+        }
+        for uc in &l.user_configs {
+            if seen_secrets.insert(uc.secret.clone()) {
+                specs.push(DesiredUserSpec {
+                    username: uc.name.clone().unwrap_or_else(|| uc.secret.clone()),
+                    secret: uc.secret.clone(),
+                    quota_bytes: uc.quota_bytes,
+                    rate_limit_up: uc.rate_limit_up,
+                    rate_limit_down: uc.rate_limit_down,
+                    brutal_mbps: uc.brutal_mbps,
+                });
+            }
+        }
+        for u in &l.users {
+            if seen_secrets.insert(u.clone()) {
+                specs.push(DesiredUserSpec {
+                    username: u.clone(),
+                    secret: u.clone(),
+                    quota_bytes: None,
+                    rate_limit_up: None,
+                    rate_limit_down: None,
+                    brutal_mbps: None,
+                });
+            }
+        }
+    }
+    specs
+}
+
+fn build_user_account_from_spec(spec: &DesiredUserSpec) -> Arc<vp_core::UserAccount> {
+    let limiter = if spec.rate_limit_up.is_some() || spec.rate_limit_down.is_some() {
+        Some(Arc::new(vp_core::BandwidthLimiter::from_mbps(
+            spec.rate_limit_up,
+            spec.rate_limit_down,
+        )))
+    } else {
+        None
+    };
+    let brutal = spec
+        .brutal_mbps
+        .map(|mbps| Arc::new(vp_core::BrutalPacer::from_mbps(mbps)));
+    Arc::new(
+        vp_core::UserAccount::new(
+            spec.username.clone(),
+            spec.secret.clone(),
+            spec.quota_bytes,
+            limiter,
+        )
+        .with_brutal(brutal),
+    )
+}
+
+/// 热重载同步监听器多用户表：保留未变更用户的流量统计，增删改即时生效，
+/// 并主动关闭已删除用户的现存连接，防止长连接继续沿用失效凭据。
+fn sync_config_users(
+    mgr: &vp_core::UserManager,
+    conns: &ConnTable,
+    old_listeners: Option<&[vp_config::ListenerCfg]>,
+    new_listeners: &[vp_config::ListenerCfg],
+) {
+    let old_specs = old_listeners
+        .map(collect_dynamic_listener_users)
+        .unwrap_or_default();
+    let old_by_secret: HashMap<String, DesiredUserSpec> = old_specs
+        .into_iter()
+        .map(|s| (s.secret.clone(), s))
+        .collect();
+    let new_specs = collect_dynamic_listener_users(new_listeners);
+    let new_secrets: std::collections::HashSet<&str> =
+        new_specs.iter().map(|s| s.secret.as_str()).collect();
+
+    for old_secret in old_by_secret.keys() {
+        if !new_secrets.contains(old_secret.as_str()) {
+            if let Some(removed) = mgr.remove_user(old_secret) {
+                conns.kill_by_user(&removed.username);
+            }
+        }
+    }
+
+    for spec in &new_specs {
+        let existing = mgr.get_user(&spec.secret);
+        let unchanged = existing.as_ref().is_some_and(|cur| {
+            cur.username.as_ref() == spec.username
+                && cur.quota_bytes == spec.quota_bytes
+                && old_by_secret.get(&spec.secret) == Some(spec)
+        });
+        if unchanged {
+            continue;
+        }
+        let prev_traffic = mgr
+            .remove_user(&spec.secret)
+            .map(|u| (u.upload.load(Relaxed), u.download.load(Relaxed)));
+        let account = build_user_account_from_spec(spec);
+        if let Some((up, down)) = prev_traffic {
+            account.upload.store(up, Relaxed);
+            account.download.store(down, Relaxed);
+        }
+        mgr.add_user(account);
+    }
 }
 
 /// 比对新旧配置中仅启动时绑定端口/监听套接字、不支持热更新的字段
@@ -865,7 +1029,9 @@ pub(crate) fn diff_restart_required_fields(
             .iter()
             .zip(new_cfg.listeners.iter())
             .any(|(a, b)| {
-                a.name != b.name || a.kind != b.kind || a.listen != b.listen || a.port != b.port
+                !listener_non_user_fields_equal(a, b)
+                    || (!is_dynamic_user_listener_kind(&b.kind)
+                        && (a.users != b.users || a.user_configs != b.user_configs))
             })
     {
         fields.push("listeners".into());
@@ -935,18 +1101,25 @@ async fn commit_reload_locked(
     )
     .await?;
 
-    let restart_fields = {
+    let (old_cfg_opt, restart_fields) = {
         let old_meta = target.config_meta.read().unwrap().clone();
         if let Some(old) = old_meta {
             if let Ok(old_cfg) = parse_config_for_fmt(&old.text, old.fmt) {
-                diff_restart_required_fields(&old_cfg, &new_cfg)
+                let fields = diff_restart_required_fields(&old_cfg, &new_cfg);
+                (Some(old_cfg), fields)
             } else {
-                Vec::new()
+                (None, Vec::new())
             }
         } else {
-            Vec::new()
+            (None, Vec::new())
         }
     };
+    sync_config_users(
+        target.user_manager,
+        target.conns,
+        old_cfg_opt.as_ref().map(|c| c.listeners.as_slice()),
+        &new_cfg.listeners,
+    );
 
     let new_dns_snap = new_app.dns_handle.snapshot();
     let same_pool = match (&old_pool, &new_dns_snap.fake_ip) {

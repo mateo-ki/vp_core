@@ -18,6 +18,7 @@ pub(crate) async fn reload_into(
         stats: &st.stats,
         conns: &st.conns,
         dns_handle: &st.dns_handle,
+        user_manager: &st.user_manager,
         restart_required_fields: &st.restart_required_fields,
         background_tasks: &st.background_tasks,
     };
@@ -134,23 +135,63 @@ pub(crate) async fn handle_configs_put(
     query: &str,
     body_bytes: &[u8],
 ) {
-    // 热重载：PUT /configs?path=... 或 JSON body {"path": "..."} 或重新读取当前配置
+    // 热重载：PUT /configs?path=... 或 JSON body {"path": "...", "payload": "..."} 或重新读取当前配置
     let mut target_path = query_param(query, "path");
-    if target_path.is_none() && !body_bytes.is_empty() {
+    let mut inline_payload: Option<String> = None;
+    if !body_bytes.is_empty() {
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
-            if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
-                target_path = Some(p.to_string());
+            if target_path.is_none() {
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    target_path = Some(p.to_string());
+                }
+            }
+            if let Some(p) = val.get("payload").and_then(|v| v.as_str()) {
+                if !p.trim().is_empty() {
+                    inline_payload = Some(p.to_string());
+                }
             }
         }
     }
 
-    let reload_res: std::result::Result<Vec<String>, String> = if let Some(p) = target_path {
+    let is_ephemeral_staging = |p: &std::path::Path| -> bool {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".switch-") || n.starts_with(".reload-"))
+    };
+
+    let cur_meta = st.config_meta.read().unwrap().clone();
+    let reload_res: std::result::Result<Vec<String>, String> = if let Some(text) = inline_payload {
+        let base_from_req = target_path.as_deref().map(std::path::PathBuf::from);
+        let fmt = base_from_req
+            .as_deref()
+            .map(|p| vp_config::Format::from_path(&p.to_string_lossy()))
+            .or_else(|| cur_meta.as_ref().map(|m| m.fmt))
+            .unwrap_or(vp_config::Format::Yaml);
+        let dir = base_from_req
+            .as_deref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .filter(|d| !d.as_os_str().is_empty())
+            .or_else(|| cur_meta.as_ref().map(|m| m.base_dir.clone()))
+            .unwrap_or_default();
+        // 宿主机通过临时文件（.switch-*.yaml / .reload-*.yaml）热切配置后随即 rename 覆盖主配置，
+        // 若把 config_meta.path 替换成临时文件路径，紧随其后的文件变更监控会因读不到临时文件而报 os error 2。
+        let persisted_path = match base_from_req {
+            Some(p) if !is_ephemeral_staging(&p) => Some(p),
+            _ => cur_meta.as_ref().and_then(|m| m.path.clone()),
+        };
+        reload_into(st, persisted_path, &text, fmt, dir).await
+    } else if let Some(p) = target_path {
         let base = std::path::PathBuf::from(&p);
         match tokio::fs::read_to_string(&base).await {
             Ok(t) => {
                 let fmt = vp_config::Format::from_path(&p);
                 let dir = base.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                reload_into(st, Some(base), &t, fmt, dir).await
+                let persisted_path = if is_ephemeral_staging(&base) {
+                    cur_meta.as_ref().and_then(|m| m.path.clone())
+                } else {
+                    Some(base)
+                };
+                reload_into(st, persisted_path, &t, fmt, dir).await
             }
             Err(e) => {
                 tracing::warn!("读取路径 {p:?} 失败: {e}");
@@ -158,8 +199,7 @@ pub(crate) async fn handle_configs_put(
             }
         }
     } else {
-        let cur = st.config_meta.read().unwrap().clone();
-        match cur {
+        match cur_meta {
             Some(meta) => {
                 let (new_text, new_fmt, new_dir) = if let Some(ref path) = meta.path {
                     match tokio::fs::read_to_string(path).await {

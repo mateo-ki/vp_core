@@ -638,14 +638,22 @@ fn parse_hysteria1(rest: &str) -> Result<SubNode> {
     {
         f.push(("skip-cert-verify".into(), "true".into()));
     }
-    // obfsParam = base64 编码的混淆密码；obfs=xplus 仅为类型标记
-    if let Some(op) = p.get("obfsParam") {
-        if !op.is_empty() {
-            let pw = decode_base64_flexible(op)
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_else(|| op.clone());
-            f.push(("obfs-password".into(), q(&pw)));
+    if let Some(proto) = p.get("protocol") {
+        if !proto.is_empty() {
+            f.push(("protocol".into(), q(proto)));
         }
+    }
+    // obfsParam = base64 编码或明文混淆密码；obfs=xplus 为类型标记，其余视为混淆密码
+    if let Some(op) = p.get("obfsParam").filter(|s| !s.is_empty()) {
+        let pw = decode_base64_flexible(op)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| op.clone());
+        f.push(("obfs-password".into(), q(&pw)));
+    } else if let Some(ob) = p
+        .get("obfs")
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("xplus"))
+    {
+        f.push(("obfs".into(), q(ob)));
     }
     if let Some(alpn) = p.get("alpn") {
         if !alpn.is_empty() && !alpn.eq_ignore_ascii_case("hysteria") {

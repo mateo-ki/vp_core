@@ -1262,6 +1262,15 @@ fn lower_node(
             }
         }
         "hysteria" | "hy" => {
+            let ports = map
+                .get("ports")
+                .or_else(|| map.get("mport"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let protocol = map
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
             let auth = map
                 .get("auth")
                 .or_else(|| map.get("auth_str"))
@@ -1283,6 +1292,8 @@ fn lower_node(
             OutboundKind::Hysteria {
                 server,
                 port,
+                ports,
+                protocol,
                 auth,
                 up_mbps,
                 down_mbps,

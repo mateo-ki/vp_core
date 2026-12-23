@@ -278,6 +278,8 @@ impl From<VpIr> for Config {
                             secret: k.secret,
                             timeout_secs: Some(k.timeout_secs),
                         }),
+                        protocol: None,
+                        alpn: Vec::new(),
                         rrl: s.rrl.map(|r| RrlConfig {
                             max_qps: Some(r.max_qps),
                             burst: Some(r.burst),
@@ -824,6 +826,8 @@ fn lower_proxy_cfg(p: ProxyCfg) -> OutboundSpec {
             OutboundKind::Hysteria {
                 server: h.server,
                 port: h.port,
+                ports: h.ports,
+                protocol: h.protocol,
                 auth: h.auth_str.or(h.auth),
                 up_mbps: h.up.map(|u| u as u64),
                 down_mbps: h.down.map(|d| d as u64),
@@ -1552,6 +1556,8 @@ impl From<OutboundSpec> for ProxyCfg {
             OutboundKind::Hysteria {
                 server,
                 port,
+                ports,
+                protocol,
                 auth,
                 up_mbps,
                 down_mbps,
@@ -1563,11 +1569,13 @@ impl From<OutboundSpec> for ProxyCfg {
             } => ProxyKind::Hysteria(Hysteria1Cfg {
                 server,
                 port,
+                ports,
+                hop_interval: None,
                 auth_str: auth,
                 auth: None,
                 up: up_mbps.map(|u| u as u32),
                 down: down_mbps.map(|d| d as u32),
-                protocol: Some("udp".into()),
+                protocol: protocol.or_else(|| Some("udp".into())),
                 obfs,
                 obfs_password,
                 sni,

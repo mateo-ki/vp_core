@@ -35,6 +35,7 @@ impl Format {
 
 /// 解析配置文本。格式由参数指定。
 pub fn parse(text: &str, fmt: Format) -> Result<Config> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut json_value: serde_json::Value = match fmt {
         Format::Yaml => {
             let v: serde_yaml::Value = serde_yaml::from_str(text)

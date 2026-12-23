@@ -680,6 +680,8 @@ node "hu-node" vless {
                 OutboundKind::Hysteria {
                     server: "5.5.5.5".into(),
                     port: 443,
+                    ports: None,
+                    protocol: Some("udp".into()),
                     auth: Some("hy1-auth".into()),
                     up_mbps: Some(50),
                     down_mbps: Some(200),

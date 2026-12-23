@@ -513,11 +513,11 @@ pub struct UserConfig {
     pub brutal_mbps: Option<u32>,
 }
 
-/// 服务端入站定义（支持 tproxy/redir/mixed/socks5/http/trojan/vmess/vless/ss/tuic/hysteria2）
+/// 服务端入站定义（支持 tproxy/redir/mixed/socks5/http/trojan/vmess/vless/ss/tuic/hysteria/hysteria2）
 #[derive(Debug, Clone, Deserialize)]
 pub struct ListenerCfg {
     pub name: String,
-    /// trojan / vmess / vless / ss / anytls / mieru / brook / snell / naive / tuic / hysteria2 / tproxy / redir / mixed / socks5 / http
+    /// trojan / vmess / vless / ss / anytls / mieru / brook / snell / naive / tuic / hysteria / hysteria2 / tproxy / redir / mixed / socks5 / http
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
@@ -593,6 +593,12 @@ pub struct ListenerCfg {
     /// 端口敲门防扫描（Knock Server 验证通过后向源 IP 临时开门）
     #[serde(default)]
     pub knock: Option<KnockConfig>,
+    /// 传输伪装协议（hysteria v1 支持 "udp" / "wechat-video"）
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// 自定义 ALPN 列表（hysteria v1 listener 默认 ["h3", "hysteria"]）
+    #[serde(alias = "alpn", default, deserialize_with = "de_alpn_list_lenient")]
+    pub alpn: Vec<String>,
     /// UDP 响应速率限制（RRL）防反射放大攻击与限频
     #[serde(default)]
     pub rrl: Option<RrlConfig>,
@@ -1556,12 +1562,16 @@ pub struct Hysteria2Cfg {
 }
 
 /// Hysteria v1 出站配置（Clash/mihomo 语法）。
-/// 协议：QUIC（ALPN hysteria）+ struc 大端二进制帧 + XPlus 混淆。
+/// 协议：QUIC（ALPN hysteria/h3）+ struc 大端二进制帧 + XPlus/wechat-video 混淆。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Hysteria1Cfg {
     pub server: String,
     #[serde(deserialize_with = "de_u16_lenient")]
     pub port: u16,
+    #[serde(alias = "mport", default)]
+    pub ports: Option<String>,
+    #[serde(alias = "hop-interval", alias = "hop_interval", default)]
+    pub hop_interval: Option<u64>,
     #[serde(alias = "auth-str", alias = "auth_str", default)]
     pub auth_str: Option<String>,
     #[serde(default)]
@@ -1580,7 +1590,7 @@ pub struct Hysteria1Cfg {
         deserialize_with = "de_opt_bandwidth_mbps"
     )]
     pub down: Option<u32>,
-    /// 传输层伪装：仅支持 udp（默认）；wechat-video / faketcp 不支持
+    /// 传输层伪装：支持 udp（默认）与 wechat-video；faketcp 不支持
     #[serde(default)]
     pub protocol: Option<String>,
     /// 混淆：salamander（v1 的 XPlus 实现）

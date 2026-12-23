@@ -746,6 +746,8 @@ fn serialize_outbound(ob: &OutboundSpec, out: &mut String) {
         OutboundKind::Hysteria {
             server,
             port,
+            ports,
+            protocol,
             auth,
             up_mbps,
             down_mbps,
@@ -758,6 +760,12 @@ fn serialize_outbound(ob: &OutboundSpec, out: &mut String) {
         } => {
             out.push_str(&format!("    server: \"{}\"\n", escape_str(server)));
             out.push_str(&format!("    port: {port}\n"));
+            if let Some(ps) = ports {
+                out.push_str(&format!("    ports: \"{}\"\n", escape_str(ps)));
+            }
+            if let Some(pr) = protocol {
+                out.push_str(&format!("    protocol: \"{}\"\n", escape_str(pr)));
+            }
             if let Some(a) = auth {
                 out.push_str(&format!("    auth: \"{}\"\n", escape_str(a)));
             }

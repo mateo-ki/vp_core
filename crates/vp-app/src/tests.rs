@@ -1130,6 +1130,121 @@ rules: ['MATCH,DIRECT']
     let _ = std::fs::remove_file(&key_path);
 }
 
+/// listeners 段端到端：hysteria v1 服务端入站（wechat-video + XPlus obfs）← Hysteria1Outbound ← echo
+#[tokio::test]
+async fn hysteria1_listener_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = echo.accept().await.unwrap();
+        let mut b = [0u8; 256];
+        loop {
+            let n = s.read(&mut b).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            s.write_all(&b[..n]).await.unwrap();
+        }
+    });
+
+    let udp_echo = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let udp_port = udp_echo.local_addr().unwrap().port();
+    tokio::spawn({
+        let udp_echo = udp_echo.clone();
+        async move {
+            let mut b = [0u8; 1024];
+            if let Ok((n, from)) = udp_echo.recv_from(&mut b).await {
+                let mut reply = b"udp-echo:".to_vec();
+                reply.extend_from_slice(&b[..n]);
+                let _ = udp_echo.send_to(&reply, from).await;
+            }
+        }
+    });
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = std::env::temp_dir().join(format!("hy1_cert_{}.pem", vp_common::now_millis()));
+    let key_path = std::env::temp_dir().join(format!("hy1_key_{}.pem", vp_common::now_millis()));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let cert_str = cert_path.to_str().unwrap().replace('\\', "/");
+    let key_str = key_path.to_str().unwrap().replace('\\', "/");
+
+    let cfg = format!(
+        "listeners:
+  - name: srv-hy1
+    type: hysteria
+    port: 0
+    protocol: wechat-video
+    obfs: hy1-obfs-pw
+    cert: \"{cert_str}\"
+    key: \"{key_str}\"
+    users: [\"pw-hy1\"]
+rules: ['MATCH,DIRECT']
+"
+    );
+    let app = App::start(&cfg, vp_config::Format::Yaml, &std::env::temp_dir(), true)
+        .await
+        .unwrap();
+    let hy1_port = app
+        .listen_ports
+        .iter()
+        .find(|(t, _)| t == "srv-hy1")
+        .map(|(_, p)| *p)
+        .expect("hysteria listener 应已监听");
+
+    let out = vp_protocol::hysteria::Hysteria1Outbound::new(&vp_config::Hysteria1Cfg {
+        server: "127.0.0.1".into(),
+        port: hy1_port,
+        ports: None,
+        hop_interval: None,
+        auth_str: Some("pw-hy1".into()),
+        auth: None,
+        up: None,
+        down: None,
+        protocol: Some("wechat-video".into()),
+        obfs: Some("hy1-obfs-pw".into()),
+        obfs_password: None,
+        sni: Some("localhost".into()),
+        alpn: vec!["h3".into()],
+        skip_cert_verify: true,
+    })
+    .unwrap();
+
+    let dst = vp_common::DstAddr::ip("127.0.0.1".parse().unwrap(), echo_port);
+    let sess = vp_core::Session::new_tcp("t".into(), None, dst.clone());
+    let mut s = out
+        .connect_stream(&sess, &dst)
+        .await
+        .expect("hysteria v1 TCP 出站应成功");
+    s.write_all(b"hy1-listener-e2e").await.unwrap();
+    let mut buf = [0u8; 16];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"hy1-listener-e2e");
+
+    let udp_dst = vp_common::DstAddr::ip("127.0.0.1".parse().unwrap(), udp_port);
+    let udp_sess = vp_core::Session::new_tcp("t".into(), None, udp_dst.clone());
+    let mut pc = out
+        .connect_packet(&udp_sess, &udp_dst)
+        .await
+        .expect("hysteria v1 UDP 出站应成功");
+    let pkt = vp_core::UdpPacket {
+        src: "127.0.0.1:1".parse().unwrap(),
+        dst: format!("127.0.0.1:{udp_port}").parse().unwrap(),
+        data: bytes::Bytes::from_static(b"hy1-ping"),
+    };
+    pc.send(&pkt).await.unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), pc.recv())
+        .await
+        .expect("UDP recv timeout")
+        .unwrap();
+    assert_eq!(&got.data[..], &b"udp-echo:hy1-ping"[..]);
+
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
+}
+
 /// listeners 段端到端：Trojan Fallback（探测回落至 Web 伪装站点）与合法 Trojan 代理共存
 #[tokio::test]
 async fn trojan_fallback_and_multi_user_e2e() {

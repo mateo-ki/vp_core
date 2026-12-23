@@ -67,6 +67,8 @@ pub enum OutboundKind {
     Hysteria {
         server: String,
         port: u16,
+        ports: Option<String>,
+        protocol: Option<String>,
         auth: Option<String>,
         up_mbps: Option<u64>,
         down_mbps: Option<u64>,

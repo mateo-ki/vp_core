@@ -2461,6 +2461,49 @@ fn build_listener(
                 gate,
             )))
         }
+        "hy" | "hysteria" | "hysteria1" => {
+            populate_user_manager(&global_user_mgr, &l.user_configs, &l.users);
+            let cert_val = l.cert.as_deref().ok_or_else(|| {
+                Error::Config("hysteria listener 需要 cert 证书配置 (文件路径或 PEM)".into())
+            })?;
+            let key_val = l.key.as_deref().ok_or_else(|| {
+                Error::Config("hysteria listener 需要 key 私钥配置 (文件路径或 PEM)".into())
+            })?;
+            let cert_pem = load_pem(cert_val, "hysteria cert")?;
+            let key_pem = load_pem(key_val, "hysteria key")?;
+            let mut users = l.users.clone();
+            for u in global_user_mgr.all_users() {
+                if !users.iter().any(|s| s == &*u.secret) {
+                    users.push(u.secret.to_string());
+                }
+            }
+            let obfs_pw = l
+                .obfs_password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    l.obfs
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("xplus"))
+                });
+            Ok(Arc::new(
+                vp_protocol::hysteria::Hysteria1Inbound::with_gate(
+                    bind,
+                    l.port,
+                    tag,
+                    &users,
+                    cert_pem,
+                    key_pem,
+                    Some(global_user_mgr),
+                    obfs_pw,
+                    l.protocol.as_deref(),
+                    l.alpn.clone(),
+                    gate,
+                )?,
+            ))
+        }
         "hy2" | "hysteria2" => {
             populate_user_manager(&global_user_mgr, &l.user_configs, &l.users);
             let cert_val = l.cert.as_deref().ok_or_else(|| {
@@ -2581,7 +2624,7 @@ fn build_listener(
             )?))
         }
         other => Err(Error::Unsupported(format!(
-            "listener 类型 {other:?}（支持 tproxy/redir/mixed/socks5/http/trojan/vmess/vless/ss/tuic/hysteria2/mux 等）"
+            "listener 类型 {other:?}（支持 tproxy/redir/mixed/socks5/http/trojan/vmess/vless/ss/tuic/hysteria/hysteria2/mux 等）"
         ))),
     }
 }

@@ -1,4 +1,4 @@
-//! Hysteria v1 协议（QUIC + struc 大端二进制帧 + XPlus 混淆）。
+//! Hysteria v1 协议（QUIC + struc 大端二进制帧 + XPlus / wechat-video 混淆）。
 //!
 //! 线上格式对齐 apernet/hysteria `hy1` 分支 `core/cs/protocol.go`
 //! （lunixbochs/struc 默认大端序）：
@@ -10,14 +10,13 @@
 //!   数据报走 QUIC datagram：udpMessage `{u32 Session, u16 HostLen, Host, u16 Port,
 //!   u16 MsgID, u8 FragID, u8 FragCount, u16 DataLen, Data}`
 //! - XPlus 混淆（obfs，值为密码本身）：报文 = `[16B 随机盐][SHA256(key‖salt) 循环 XOR 载荷]`
-//!
-//! 传输伪装仅支持 `protocol: udp`（默认）；wechat-video / faketcp 需要特定
-//! 包伪装层，配置中出现时报错提示。
+//! - `protocol: wechat-video` 伪装：发送报文前置 13 字节微信视频包头（若同时配置
+//!   obfs，则包头位于 XPlus 混淆外层：`[13B WeChat][XPlus(QUIC)]`）。`faketcp` 暂不支持。
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::task::{Poll, ready};
 
 use async_trait::async_trait;
@@ -26,10 +25,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, mpsc};
 
 use vp_common::{DstAddr, Error, Result};
+use vp_core::inbound::InboundCtx;
 use vp_core::session::Session;
-use vp_core::{Outbound, PacketConn, ProxyStream, UdpPacket};
+use vp_core::tunnel::{RelayHook, relay};
+use vp_core::{Inbound, Outbound, PacketConn, ProxyStream, UdpPacket};
 
 const PROTOCOL_VERSION: u8 = 3;
+/// 微信视频 UDP 伪装 13 字节固定模板（[2..6] 为大端自增序号）
+const WECHAT_HEAD_PREFIX: [u8; 2] = [0xa1, 0x08];
+const WECHAT_HEAD_SUFFIX: [u8; 7] = [0x00, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30];
+const WECHAT_HEADER_LEN: usize = 13;
 
 // ---------------------------------------------------------------------------
 // XPlus 混淆（hysteria v1 obfs；报文格式：[16B salt][XOR 载荷]）
@@ -85,6 +90,8 @@ pub struct Hysteria1Outbound {
     name: String,
     server: String,
     port: u16,
+    port_ranges: Vec<(u16, u16)>,
+    hop_interval_secs: u64,
     auth: Vec<u8>,
     sni: String,
     alpn: Vec<String>,
@@ -92,6 +99,7 @@ pub struct Hysteria1Outbound {
     send_bps: u64,
     recv_bps: u64,
     obfs: Option<Arc<XPlusObfs>>,
+    wechat_video: bool,
     session: Mutex<Option<Arc<Hy1Session>>>,
 }
 
@@ -101,6 +109,7 @@ pub struct Hy1Session {
     pub udp_demux: Arc<Hy1UdpDemuxer>,
     /// 控制流句柄：与连接同生命周期持有，避免 Drop 触发 RESET/STOP 影响会话
     pub _ctl_streams: (quinn::SendStream, quinn::RecvStream),
+    pub created_at: std::time::Instant,
 }
 
 impl Hy1Session {
@@ -111,18 +120,35 @@ impl Hy1Session {
 
 impl Hysteria1Outbound {
     pub fn new(cfg: &vp_config::Hysteria1Cfg) -> Result<Self> {
-        let proto = cfg.protocol.as_deref().unwrap_or("udp");
-        if !proto.eq_ignore_ascii_case("udp") {
-            return Err(Error::Unsupported(format!(
-                "hysteria v1 protocol {proto:?} 暂不支持（仅支持 udp）"
-            )));
-        }
+        let proto = cfg
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("udp");
+        let wechat_video = match proto.to_ascii_lowercase().as_str() {
+            "udp" => false,
+            "wechat-video" | "wechat_video" => true,
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "hysteria v1 protocol {proto:?} 暂不支持（仅支持 udp / wechat-video）"
+                )));
+            }
+        };
         // v1 的 obfs 字段即为混淆密码（mihomo 语义）；兼容 obfs-password
         let obfs_pass = cfg
             .obfs_password
             .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| cfg.obfs.clone().filter(|s| !s.is_empty()));
+            .or_else(|| {
+                cfg.obfs
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
         let obfs = obfs_pass.map(|p| Arc::new(XPlusObfs::new(p.as_bytes())));
         // auth 语义（对齐 Clash Premium / mihomo 两种写法）：
         // - mihomo：auth = 密码；auth-str = 编码方法（str/base64）
@@ -145,14 +171,38 @@ impl Hysteria1Outbound {
             }
             None => return Err(Error::Config("hysteria v1 缺少 auth / auth-str".into())),
         };
+        let port_ranges = cfg
+            .ports
+            .as_deref()
+            .map(crate::hysteria2::parse_port_ranges)
+            .unwrap_or_default();
+        let hop_interval_secs = cfg.hop_interval.unwrap_or(30).max(5);
+        // hy1 服务端严格拒绝 SendBPS==0 或 RecvBPS==0（"invalid rate from client"），
+        // 缺省或填 0 时兜底到合理默认值，防止节点未写 up/down 时无法握手。
+        let up_mbps = cfg.up.unwrap_or(100).max(1) as u64;
+        let down_mbps = cfg.down.unwrap_or(500).max(1) as u64;
+        let sni = cfg
+            .sni
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.server)
+            .to_string();
         Ok(Hysteria1Outbound {
             name: "hysteria".into(),
             server: cfg.server.clone(),
             port: cfg.port,
+            port_ranges,
+            hop_interval_secs,
             auth,
-            sni: cfg.sni.clone().unwrap_or_else(|| cfg.server.clone()),
+            sni,
             alpn: {
-                let mut list = cfg.alpn.clone();
+                let mut list: Vec<String> = cfg
+                    .alpn
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 // 兜底追加 hysteria（服务器只认 hysteria 而配置写了 h3 的场景）
                 if !list.iter().any(|a| a.eq_ignore_ascii_case("hysteria")) {
                     list.push("hysteria".into());
@@ -160,9 +210,10 @@ impl Hysteria1Outbound {
                 list
             },
             skip_verify: cfg.skip_cert_verify,
-            send_bps: (cfg.up.unwrap_or(0) as u64) * 125_000,
-            recv_bps: (cfg.down.unwrap_or(0) as u64) * 125_000,
+            send_bps: up_mbps * 125_000,
+            recv_bps: down_mbps * 125_000,
             obfs,
+            wechat_video,
             session: Mutex::new(None),
         })
     }
@@ -199,7 +250,8 @@ impl Hysteria1Outbound {
     }
 
     async fn connect_quic(&self) -> Result<(quinn::Connection, quinn::Endpoint)> {
-        let addrs = vp_transport::resolve_node_addrs(&self.server, self.port).await?;
+        let port = crate::hysteria2::pick_port_from_ranges(self.port, &self.port_ranges);
+        let addrs = vp_transport::resolve_node_addrs(&self.server, port).await?;
         vp_transport::race_addrs(&addrs, vp_transport::HAPPY_EYEBALLS_DELAY, |addr| {
             self.connect_quic_addr(addr)
         })
@@ -210,31 +262,41 @@ impl Hysteria1Outbound {
         &self,
         addr: std::net::SocketAddr,
     ) -> Result<(quinn::Connection, quinn::Endpoint)> {
-        tracing::debug!(target: "hy1", %addr, sni = %self.sni, alpn = ?self.alpn, "hy1: 开始 QUIC 握手");
+        tracing::debug!(
+            target: "hy1",
+            %addr,
+            sni = %self.sni,
+            alpn = ?self.alpn,
+            wechat_video = self.wechat_video,
+            "hy1: 开始 QUIC 握手"
+        );
         let bind: &'static str = if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
         };
         let sock = vp_transport::create_udp_socket(bind.parse().unwrap())?;
-        let mut ep = match &self.obfs {
-            Some(ob) => {
-                let wrapped = Arc::new(ObfsUdpSocket::new(sock, ob.clone()));
-                quinn::Endpoint::new_with_abstract_socket(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    wrapped,
-                    Arc::new(quinn::TokioRuntime),
-                )
-                .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 endpoint: {e}"))))?
-            }
-            None => quinn::Endpoint::new(
+        let mut ep = if self.obfs.is_some() || self.wechat_video {
+            let wrapped = Arc::new(Hy1UdpSocket::new(
+                sock,
+                self.obfs.clone(),
+                self.wechat_video,
+            ));
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                wrapped,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 endpoint: {e}"))))?
+        } else {
+            quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 None,
                 sock.into_std().map_err(Error::Io)?,
                 Arc::new(quinn::TokioRuntime),
             )
-            .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 endpoint: {e}"))))?,
+            .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 endpoint: {e}"))))?
         };
         ep.set_default_client_config(self.client_config());
         let conn = ep
@@ -307,7 +369,9 @@ impl Hysteria1Outbound {
     async fn get_or_connect_session(&self) -> Result<Arc<Hy1Session>> {
         let mut guard = self.session.lock().await;
         if let Some(ref s) = *guard {
-            if s.is_alive() {
+            let need_hop = !self.port_ranges.is_empty()
+                && s.created_at.elapsed() >= std::time::Duration::from_secs(self.hop_interval_secs);
+            if s.is_alive() && !need_hop {
                 return Ok(s.clone());
             }
         }
@@ -324,6 +388,7 @@ impl Hysteria1Outbound {
             endpoint: ep,
             udp_demux,
             _ctl_streams: ctl_streams,
+            created_at: std::time::Instant::now(),
         });
         *guard = Some(s.clone());
         Ok(s)
@@ -480,19 +545,13 @@ impl PacketConn for Hy1UdpConn {
         // 本机有意义，原样发出去远端必然黑洞。域名直接交给服务端解析。
         let dst = vp_core::effective_udp_dst(&self.target, pkt);
         let host = dst.host.to_string();
-        let mut msg = Vec::with_capacity(pkt.data.len() + host.len() + 16);
-        msg.extend_from_slice(&self.session_id.to_be_bytes());
-        msg.extend_from_slice(&(host.len() as u16).to_be_bytes());
-        msg.extend_from_slice(host.as_bytes());
-        msg.extend_from_slice(&dst.port.to_be_bytes());
-        msg.extend_from_slice(&msg_id.to_be_bytes());
-        msg.push(0); // FragID
-        msg.push(1); // FragCount
-        msg.extend_from_slice(&(pkt.data.len() as u16).to_be_bytes());
-        msg.extend_from_slice(&pkt.data);
-        self.conn
-            .send_datagram(bytes::Bytes::from(msg))
-            .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 datagram: {e}"))))?;
+        let max_dg = self.conn.max_datagram_size().unwrap_or(0);
+        for msg in frag_hy1_udp_message(self.session_id, &host, dst.port, msg_id, &pkt.data, max_dg)
+        {
+            self.conn
+                .send_datagram(msg)
+                .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 datagram: {e}"))))?;
+        }
         Ok(())
     }
 
@@ -540,10 +599,7 @@ impl Hy1UdpDemuxer {
     }
 
     async fn dispatch(&self, session: u32, host: String, port: u16, data: Vec<u8>) {
-        let addr = match format!("{host}:{port}").parse::<SocketAddr>() {
-            Ok(a) => a,
-            Err(_) => return,
-        };
+        let addr = parse_socket_addr_lenient(&host, port, self.remote.ip());
         let tx = self.map.lock().await.get(&session).cloned();
         if let Some(tx) = tx {
             let _ = tx
@@ -567,6 +623,9 @@ async fn demux_task(conn: quinn::Connection, demux: Arc<Hy1UdpDemuxer>) {
         };
         if frag_count <= 1 {
             demux.dispatch(session, host, port, data).await;
+            continue;
+        }
+        if frag_id >= frag_count {
             continue;
         }
         // 分片重组
@@ -644,30 +703,148 @@ fn parse_udp_message(buf: &[u8]) -> Option<UdpMsgParts> {
 }
 
 // ---------------------------------------------------------------------------
-// XPlus 混淆 UDP socket（quinn AsyncUdpSocket 包装）
+// 传输封装：XPlus / wechat-video 混淆 UDP socket（出站与入站共用）
 // ---------------------------------------------------------------------------
 
-struct ObfsUdpSocket {
-    sock: Arc<tokio::net::UdpSocket>,
-    obfs: Arc<XPlusObfs>,
+fn parse_socket_addr_lenient(host: &str, port: u16, fallback_ip: IpAddr) -> SocketAddr {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return SocketAddr::new(ip, port);
+    }
+    if let Ok(addr) = format!("{host}:{port}").parse::<SocketAddr>() {
+        return addr;
+    }
+    SocketAddr::new(fallback_ip, port)
 }
 
-impl std::fmt::Debug for ObfsUdpSocket {
+fn frag_hy1_udp_message(
+    session_id: u32,
+    host: &str,
+    port: u16,
+    msg_id: u16,
+    data: &[u8],
+    max_datagram: usize,
+) -> Vec<bytes::Bytes> {
+    let head_len = 4 + 2 + host.len() + 2 + 2 + 1 + 1 + 2;
+    let max = if max_datagram == 0 {
+        usize::MAX
+    } else {
+        max_datagram
+    };
+    let frags = if data.is_empty() {
+        vec![(0u8, 1u8, data)]
+    } else {
+        crate::hysteria2::split_frags(data, head_len, max)
+    };
+    frags
+        .into_iter()
+        .map(|(fid, fc, part)| {
+            let mut m = Vec::with_capacity(head_len + part.len());
+            m.extend_from_slice(&session_id.to_be_bytes());
+            m.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            m.extend_from_slice(host.as_bytes());
+            m.extend_from_slice(&port.to_be_bytes());
+            m.extend_from_slice(&msg_id.to_be_bytes());
+            m.push(fid);
+            m.push(fc);
+            m.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            m.extend_from_slice(part);
+            bytes::Bytes::from(m)
+        })
+        .collect()
+}
+
+struct Hy1UdpSocket {
+    sock: Arc<tokio::net::UdpSocket>,
+    obfs: Option<Arc<XPlusObfs>>,
+    wechat_video: bool,
+    wechat_sn: AtomicU32,
+    recv_buf: std::sync::Mutex<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Hy1UdpSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ObfsUdpSocket").finish()
+        f.debug_struct("Hy1UdpSocket")
+            .field("wechat_video", &self.wechat_video)
+            .field("has_obfs", &self.obfs.is_some())
+            .finish()
     }
 }
 
-impl ObfsUdpSocket {
-    fn new(sock: tokio::net::UdpSocket, obfs: Arc<XPlusObfs>) -> Self {
-        ObfsUdpSocket {
+impl Hy1UdpSocket {
+    fn new(sock: tokio::net::UdpSocket, obfs: Option<Arc<XPlusObfs>>, wechat_video: bool) -> Self {
+        let mut rnd = [0u8; 4];
+        vp_common::rand_bytes(&mut rnd);
+        let init_sn = u32::from_be_bytes(rnd) & 0xFFFF;
+        Hy1UdpSocket {
             sock: Arc::new(sock),
             obfs,
+            wechat_video,
+            wechat_sn: AtomicU32::new(init_sn),
+            recv_buf: std::sync::Mutex::new(vec![0u8; 65_535]),
+        }
+    }
+
+    fn encode_packet(&self, plain: &[u8]) -> Vec<u8> {
+        let mut out = if let Some(ref obfs) = self.obfs {
+            let mut salt = [0u8; 16];
+            vp_common::rand_bytes(&mut salt);
+            if self.wechat_video {
+                let mut v = Vec::with_capacity(WECHAT_HEADER_LEN + 16 + plain.len());
+                v.extend_from_slice(&WECHAT_HEAD_PREFIX);
+                let sn = self.wechat_sn.fetch_add(1, Ordering::Relaxed);
+                v.extend_from_slice(&sn.to_be_bytes());
+                v.extend_from_slice(&WECHAT_HEAD_SUFFIX);
+                v.extend_from_slice(&obfs.obfuscate(plain, &salt));
+                v
+            } else {
+                obfs.obfuscate(plain, &salt)
+            }
+        } else if self.wechat_video {
+            let mut v = Vec::with_capacity(WECHAT_HEADER_LEN + plain.len());
+            v.extend_from_slice(&WECHAT_HEAD_PREFIX);
+            let sn = self.wechat_sn.fetch_add(1, Ordering::Relaxed);
+            v.extend_from_slice(&sn.to_be_bytes());
+            v.extend_from_slice(&WECHAT_HEAD_SUFFIX);
+            v.extend_from_slice(plain);
+            v
+        } else {
+            plain.to_vec()
+        };
+        if out.is_empty() && plain.is_empty() {
+            out.clear();
+        }
+        out
+    }
+
+    fn decode_packet(&self, raw: &[u8], out: &mut [u8]) -> Option<usize> {
+        let body = if self.wechat_video {
+            if raw.len() <= WECHAT_HEADER_LEN {
+                return None;
+            }
+            &raw[WECHAT_HEADER_LEN..]
+        } else {
+            raw
+        };
+        if let Some(ref obfs) = self.obfs {
+            if body.len() <= 16 {
+                return None;
+            }
+            let ks = obfs.keystream(&body[..16]);
+            let cipher = &body[16..];
+            let cap = out.len().min(cipher.len());
+            for (i, b) in cipher.iter().take(cap).enumerate() {
+                out[i] = b ^ ks[i % 32];
+            }
+            Some(cap)
+        } else {
+            let cap = out.len().min(body.len());
+            out[..cap].copy_from_slice(&body[..cap]);
+            Some(cap)
         }
     }
 }
 
-impl quinn::AsyncUdpSocket for ObfsUdpSocket {
+impl quinn::AsyncUdpSocket for Hy1UdpSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
         #[derive(Debug)]
         struct Poller {
@@ -687,9 +864,7 @@ impl quinn::AsyncUdpSocket for ObfsUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        let mut salt = [0u8; 16];
-        vp_common::rand_bytes(&mut salt);
-        let payload = self.obfs.obfuscate(transmit.contents.as_ref(), &salt);
+        let payload = self.encode_packet(transmit.contents.as_ref());
         self.sock.try_send_to(&payload, transmit.destination)?;
         Ok(())
     }
@@ -700,37 +875,461 @@ impl quinn::AsyncUdpSocket for ObfsUdpSocket {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
-        ready!(self.sock.poll_recv_ready(cx))?;
-        let mut tmp = vec![0u8; 65_535];
-        match self.sock.try_recv_from(&mut tmp) {
-            Ok((n, from)) => {
-                if n <= 16 || bufs.is_empty() {
-                    // 无有效载荷：本次返回 0 让 quinn 重试
-                    return Poll::Ready(Ok(0));
+        loop {
+            ready!(self.sock.poll_recv_ready(cx))?;
+            let mut tmp = self.recv_buf.lock().unwrap();
+            match self.sock.try_recv_from(&mut tmp) {
+                Ok((n, from)) => {
+                    if bufs.is_empty() {
+                        return Poll::Ready(Ok(0));
+                    }
+                    let Some(cap) = self.decode_packet(&tmp[..n], &mut bufs[0]) else {
+                        continue;
+                    };
+                    meta[0] = quinn::udp::RecvMeta {
+                        addr: from,
+                        len: cap,
+                        stride: cap,
+                        dst_ip: None,
+                        ecn: None,
+                    };
+                    return Poll::Ready(Ok(1));
                 }
-                let ks = self.obfs.keystream(&tmp[..16]);
-                let body = &tmp[16..n];
-                let out = &mut bufs[0];
-                let cap = out.len().min(body.len());
-                for (i, b) in body.iter().take(cap).enumerate() {
-                    out[i] = b ^ ks[i % 32];
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    // WouldBlock 已清除 Tokio 就绪标志；必须继续 loop 调用 poll_recv_ready(cx) 注册 waker！
+                    continue;
                 }
-                meta[0] = quinn::udp::RecvMeta {
-                    addr: from,
-                    len: cap,
-                    stride: cap,
-                    dst_ip: None,
-                    ecn: None,
-                };
-                Poll::Ready(Ok(1))
+                Err(e) => return Poll::Ready(Err(e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Poll::Pending,
-            Err(e) => Poll::Ready(Err(e)),
         }
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.sock.local_addr()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 服务端入站（Hysteria1Inbound）
+// ---------------------------------------------------------------------------
+
+pub struct Hysteria1Inbound {
+    bind: String,
+    port: u16,
+    tag: Arc<str>,
+    passwords: Arc<HashSet<String>>,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    user_manager: Option<Arc<vp_core::UserManager>>,
+    obfs: Option<Arc<XPlusObfs>>,
+    wechat_video: bool,
+    alpn: Vec<String>,
+    gate: Option<Arc<vp_core::InboundGate>>,
+}
+
+impl Hysteria1Inbound {
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_gate(
+        bind: &str,
+        port: u16,
+        tag: &str,
+        passwords: &[String],
+        cert_pem: Vec<u8>,
+        key_pem: Vec<u8>,
+        user_manager: Option<Arc<vp_core::UserManager>>,
+        obfs_password: Option<&str>,
+        protocol: Option<&str>,
+        alpn: Vec<String>,
+        gate: Option<Arc<vp_core::InboundGate>>,
+    ) -> Result<Self> {
+        let proto = protocol
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("udp");
+        let wechat_video = match proto.to_ascii_lowercase().as_str() {
+            "udp" => false,
+            "wechat-video" | "wechat_video" => true,
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "hysteria v1 listener protocol {other:?} 暂不支持（仅支持 udp / wechat-video）"
+                )));
+            }
+        };
+        Ok(Hysteria1Inbound {
+            bind: bind.into(),
+            port,
+            tag: tag.into(),
+            passwords: Arc::new(
+                passwords
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            cert_pem,
+            key_pem,
+            user_manager,
+            obfs: obfs_password
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| Arc::new(XPlusObfs::new(p.as_bytes()))),
+            wechat_video,
+            alpn,
+            gate,
+        })
+    }
+}
+
+#[async_trait]
+impl Inbound for Hysteria1Inbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    async fn start(self: Arc<Self>, ctx: InboundCtx) -> Result<u16> {
+        let certs: Vec<_> = rustls_pemfile::certs(&mut &self.cert_pem[..])
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::Config(format!("hy1 证书: {e}")))?;
+        let key = rustls_pemfile::private_key(&mut &self.key_pem[..])
+            .map_err(|e| Error::Config(format!("hy1 私钥: {e}")))?
+            .ok_or(Error::Config("hy1 缺私钥".into()))?;
+        let mut crypto = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| Error::Config(format!("hy1 tls: {e}")))?;
+        crypto.alpn_protocols = if self.alpn.is_empty() {
+            vec![b"h3".to_vec(), b"hysteria".to_vec()]
+        } else {
+            self.alpn
+                .iter()
+                .map(|s| s.trim().as_bytes().to_vec())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        let mut scfg = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+                .map_err(|e| Error::Config(format!("hy1 server cfg: {e}")))?,
+        ));
+        let mut t = quinn::TransportConfig::default();
+        t.datagram_receive_buffer_size(Some(1 << 20));
+        scfg.transport_config(Arc::new(t));
+
+        let bind_addr: SocketAddr = format!("{}:{}", self.bind, self.port)
+            .parse()
+            .unwrap_or_else(|_| {
+                SocketAddr::new(std::net::IpAddr::V4([0, 0, 0, 0].into()), self.port)
+            });
+        let endpoint = if self.obfs.is_some() || self.wechat_video {
+            let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
+            let wrapped = Arc::new(Hy1UdpSocket::new(
+                sock,
+                self.obfs.clone(),
+                self.wechat_video,
+            ));
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(scfg),
+                wrapped,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 server ep: {e}"))))?
+        } else {
+            quinn::Endpoint::server(scfg, bind_addr)?
+        };
+        let bound = endpoint.local_addr()?.port();
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let remote_addr = incoming.remote_address();
+                if let Some(ref g) = this.gate {
+                    if !g.check_accept(remote_addr.ip()) {
+                        continue;
+                    }
+                }
+                let Ok(conn) = incoming.await else { continue };
+                let this = this.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = this.serve_conn(conn, &ctx).await {
+                        tracing::debug!(target: "hy1", "hy1 连接结束: {e}");
+                    }
+                });
+            }
+        });
+        Ok(bound)
+    }
+}
+
+impl Hysteria1Inbound {
+    async fn send_server_hello(
+        send: &mut quinn::SendStream,
+        ok: bool,
+        send_bps: u64,
+        recv_bps: u64,
+        msg: &str,
+    ) {
+        let mut resp = Vec::with_capacity(19 + msg.len());
+        resp.push(u8::from(ok));
+        resp.extend_from_slice(&send_bps.to_be_bytes());
+        resp.extend_from_slice(&recv_bps.to_be_bytes());
+        resp.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        resp.extend_from_slice(msg.as_bytes());
+        let _ = send.write_all(&resp).await;
+        let _ = send.flush().await;
+    }
+
+    async fn send_server_response(
+        send: &mut quinn::SendStream,
+        ok: bool,
+        udp_session_id: u32,
+        msg: &str,
+    ) {
+        let mut resp = Vec::with_capacity(7 + msg.len());
+        resp.push(u8::from(ok));
+        resp.extend_from_slice(&udp_session_id.to_be_bytes());
+        resp.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        resp.extend_from_slice(msg.as_bytes());
+        let _ = send.write_all(&resp).await;
+        let _ = send.flush().await;
+    }
+
+    async fn serve_conn(self: Arc<Self>, conn: quinn::Connection, ctx: &InboundCtx) -> Result<()> {
+        // 控制流必须首先建立并完成认证
+        let (mut ctl_send, mut ctl_recv) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), conn.accept_bi())
+                .await
+                .map_err(|_| Error::Proto("hy1 等待控制流超时"))?
+                .map_err(|e| Error::Io(std::io::Error::other(format!("hy1 accept ctl: {e}"))))?;
+
+        let mut ver = [0u8; 1];
+        ctl_recv.read_exact(&mut ver).await.map_err(re)?;
+        if ver[0] != PROTOCOL_VERSION {
+            Self::send_server_hello(&mut ctl_send, false, 0, 0, "unsupported version").await;
+            return Err(Error::Proto("hy1 协议版本不匹配"));
+        }
+        let mut hello = [0u8; 18];
+        ctl_recv.read_exact(&mut hello).await.map_err(re)?;
+        let client_send_bps = u64::from_be_bytes(hello[0..8].try_into().unwrap());
+        let client_recv_bps = u64::from_be_bytes(hello[8..16].try_into().unwrap());
+        let auth_len = u16::from_be_bytes([hello[16], hello[17]]) as usize;
+        if auth_len > 4096 {
+            Self::send_server_hello(&mut ctl_send, false, 0, 0, "auth too long").await;
+            return Err(Error::Proto("hy1 auth 长度超限"));
+        }
+        let mut auth = vec![0u8; auth_len];
+        if auth_len > 0 {
+            ctl_recv.read_exact(&mut auth).await.map_err(re)?;
+        }
+        if client_send_bps == 0 || client_recv_bps == 0 {
+            Self::send_server_hello(&mut ctl_send, false, 0, 0, "invalid rate from client").await;
+            return Err(Error::Proto("hy1 客户端速率非法（不可为 0）"));
+        }
+
+        let got_auth = String::from_utf8_lossy(&auth).into_owned();
+        let mut matched_account: Option<Arc<vp_core::UserAccount>> = None;
+        if let Some(ref um) = self.user_manager {
+            if let Some(acc) = um
+                .get_user(&got_auth)
+                .or_else(|| um.get_user_by_target(&got_auth))
+            {
+                if acc.is_quota_exceeded() {
+                    Self::send_server_hello(&mut ctl_send, false, 0, 0, "quota exceeded").await;
+                    return Err(Error::ProtoMsg(format!(
+                        "hy1 用户 {} 流量超额",
+                        acc.username
+                    )));
+                }
+                matched_account = Some(acc);
+            }
+        }
+        if matched_account.is_none()
+            && !self.passwords.is_empty()
+            && !self.passwords.contains(&got_auth)
+        {
+            Self::send_server_hello(&mut ctl_send, false, 0, 0, "auth failed").await;
+            return Err(Error::Proto("hy1 认证失败"));
+        }
+        if let Some(ref g) = self.gate {
+            g.mark_authenticated(conn.remote_address().ip());
+        }
+
+        Self::send_server_hello(
+            &mut ctl_send,
+            true,
+            client_recv_bps.max(125_000),
+            client_send_bps.max(125_000),
+            "",
+        )
+        .await;
+        // 保持控制流与连接同生命周期
+        let _ctl_keep = (ctl_send, ctl_recv);
+
+        let mut udp_sessions: crate::hysteria2::UdpSessions<u32, DstAddr> = HashMap::new();
+        let next_udp_sid = AtomicU32::new(1);
+
+        loop {
+            tokio::select! {
+                bi = conn.accept_bi() => {
+                    let Ok((send, recv)) = bi else { break };
+                    let this = self.clone();
+                    let ctx = ctx.clone();
+                    let conn_c = conn.clone();
+                    let acc_c = matched_account.clone();
+                    let sid = next_udp_sid.fetch_add(1, Ordering::Relaxed).max(1);
+                    tokio::spawn(async move {
+                        this.serve_request(recv, send, &conn_c, &ctx, acc_c, sid).await;
+                    });
+                }
+                dg = conn.read_datagram() => {
+                    let Ok(dg) = dg else { break };
+                    let Some((session, host, port, msg_id, frag_id, frag_count, data)) =
+                        parse_udp_message(&dg)
+                    else {
+                        continue;
+                    };
+                    if let Some(ref u) = matched_account {
+                        if u.is_quota_exceeded() {
+                            break;
+                        }
+                        u.add_up(data.len() as u64);
+                    }
+                    let dst = host
+                        .parse::<IpAddr>()
+                        .map(|ip| DstAddr::ip(ip, port))
+                        .unwrap_or_else(|_| DstAddr::new(host, port));
+                    let (tx, defrag) = crate::hysteria2::udp_session(&mut udp_sessions, session, || {
+                        let conn_c = conn.clone();
+                        let user_c = matched_account.clone();
+                        let mut reply_msg_id = 0u16;
+                        move |from: SocketAddr, payload: &[u8]| {
+                            if let Some(ref u) = user_c {
+                                u.add_down(payload.len() as u64);
+                            }
+                            reply_msg_id = reply_msg_id.wrapping_add(1).max(1);
+                            let max_dg = conn_c.max_datagram_size().unwrap_or(0);
+                            let from_host = from.ip().to_string();
+                            for frag in frag_hy1_udp_message(
+                                session,
+                                &from_host,
+                                from.port(),
+                                reply_msg_id,
+                                payload,
+                                max_dg,
+                            ) {
+                                let _ = conn_c.send_datagram(frag);
+                            }
+                            conn_c.close_reason().is_none()
+                        }
+                    });
+                    let total = frag_count.max(1);
+                    if let Some(whole) = defrag.feed(
+                        msg_id,
+                        frag_id,
+                        total,
+                        Some(dst),
+                        bytes::Bytes::from(data),
+                    ) {
+                        let _ = tx.try_send(whole);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn serve_request(
+        &self,
+        mut recv: quinn::RecvStream,
+        mut send: quinn::SendStream,
+        conn: &quinn::Connection,
+        ctx: &InboundCtx,
+        user: Option<Arc<vp_core::UserAccount>>,
+        udp_sid: u32,
+    ) {
+        let mut head = [0u8; 3];
+        if recv.read_exact(&mut head).await.is_err() {
+            return;
+        }
+        let is_udp = head[0] != 0;
+        let host_len = u16::from_be_bytes([head[1], head[2]]) as usize;
+        if host_len > 1024 {
+            Self::send_server_response(&mut send, false, 0, "host too long").await;
+            return;
+        }
+        let mut rest = vec![0u8; host_len + 2];
+        if recv.read_exact(&mut rest).await.is_err() {
+            return;
+        }
+        let host = String::from_utf8_lossy(&rest[..host_len]).into_owned();
+        let port = u16::from_be_bytes([rest[host_len], rest[host_len + 1]]);
+
+        if is_udp {
+            Self::send_server_response(&mut send, true, udp_sid, "").await;
+            // 维持该控制子流直到对端关闭 UDP 会话
+            let mut buf = [0u8; 256];
+            while matches!(recv.read(&mut buf).await, Ok(Some(n)) if n > 0) {}
+            return;
+        }
+
+        if port == 0 {
+            Self::send_server_response(&mut send, false, 0, "invalid port").await;
+            return;
+        }
+        let dst = host
+            .parse::<IpAddr>()
+            .map(|ip| DstAddr::ip(ip, port))
+            .unwrap_or_else(|_| DstAddr::new(host, port));
+        let src = conn.remote_address();
+        let mut sess = Session::new_tcp(self.tag.clone(), Some(src), dst.clone());
+        if let Some(ref u) = user {
+            sess.inbound_user = Some(u.username.clone());
+        }
+        let res = ctx.router.pick(&sess).await;
+        let rule_tag = res.rule.as_ref().map(|r| r.rule.clone());
+        let chain_tag = if res.outbound.name() != res.via.as_ref() {
+            format!("{}[{}]", res.via, res.outbound.name())
+        } else {
+            res.outbound.name().to_string()
+        };
+
+        match res.outbound.connect_stream(&sess, &dst).await {
+            Ok(remote) => {
+                Self::send_server_response(&mut send, true, 0, "").await;
+                let client: Box<dyn ProxyStream> =
+                    Box::new(crate::hysteria2::QuicBiStream { send, recv });
+                let meta = vp_core::ConnMeta {
+                    id: sess.id,
+                    inbound: sess.inbound.clone(),
+                    network: "tcp",
+                    host: dst.host.to_string(),
+                    dst_port: dst.port,
+                    src: Some(src.to_string()),
+                    process: None,
+                    user: user.as_ref().map(|u| u.username.clone()),
+                    rule: rule_tag,
+                    chain: Some(chain_tag.into()),
+                    start: vp_common::now_millis(),
+                };
+                let hook = RelayHook {
+                    table: Some(ctx.conns.clone()),
+                    meta: Some(meta),
+                    stats: Some(ctx.stats.clone()),
+                    user: user.clone(),
+                    limiter: user.as_ref().and_then(|u| u.limiter.clone()),
+                    brutal: user.as_ref().and_then(|u| u.brutal_pacer.clone()),
+                };
+                let _ = relay(client, remote, hook).await;
+            }
+            Err(e) => {
+                tracing::debug!(target: "hy1", "hy1 目标连接失败: {e}");
+                Self::send_server_response(&mut send, false, 0, &e.to_string()).await;
+            }
+        }
     }
 }
 
@@ -1005,6 +1604,8 @@ mod tests {
         let out = Hysteria1Outbound::new(&vp_config::Hysteria1Cfg {
             server: "127.0.0.1".into(),
             port,
+            ports: None,
+            hop_interval: None,
             auth_str: Some("s3cret".into()),
             auth: None,
             up: Some(10),
@@ -1038,6 +1639,8 @@ mod tests {
         let out = Hysteria1Outbound::new(&vp_config::Hysteria1Cfg {
             server: "127.0.0.1".into(),
             port,
+            ports: None,
+            hop_interval: None,
             auth_str: Some("s3cret".into()),
             auth: None,
             up: None,
@@ -1060,5 +1663,67 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn hysteria1_wechat_video_obfs_roundtrip() {
+        let sock_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock_std.set_nonblocking(true).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let sock = tokio::net::UdpSocket::from_std(sock_std).unwrap();
+            let wrap = Hy1UdpSocket::new(sock, Some(Arc::new(XPlusObfs::new(b"xplus-pw"))), true);
+            let plain = b"hello-hy1-quic-payload";
+            let encoded = wrap.encode_packet(plain);
+            assert!(encoded.len() > WECHAT_HEADER_LEN + 16);
+            assert_eq!(&encoded[0..2], &WECHAT_HEAD_PREFIX);
+            assert_eq!(&encoded[6..13], &WECHAT_HEAD_SUFFIX);
+            let mut decoded = [0u8; 128];
+            let n = wrap.decode_packet(&encoded, &mut decoded).expect("decode");
+            assert_eq!(&decoded[..n], plain);
+        });
+    }
+
+    #[test]
+    fn hysteria1_default_nonzero_rates_and_unsupported_faketcp() {
+        let out = Hysteria1Outbound::new(&vp_config::Hysteria1Cfg {
+            server: "127.0.0.1".into(),
+            port: 443,
+            ports: None,
+            hop_interval: None,
+            auth_str: Some("pw".into()),
+            auth: None,
+            up: Some(0),
+            down: None,
+            protocol: Some("wechat-video".into()),
+            obfs: None,
+            obfs_password: None,
+            sni: Some("".into()),
+            alpn: Vec::new(),
+            skip_cert_verify: true,
+        })
+        .unwrap();
+        assert!(out.send_bps > 0);
+        assert!(out.recv_bps > 0);
+        assert!(out.wechat_video);
+        assert_eq!(out.sni, "127.0.0.1");
+
+        let err = Hysteria1Outbound::new(&vp_config::Hysteria1Cfg {
+            server: "127.0.0.1".into(),
+            port: 443,
+            ports: None,
+            hop_interval: None,
+            auth_str: Some("pw".into()),
+            auth: None,
+            up: None,
+            down: None,
+            protocol: Some("faketcp".into()),
+            obfs: None,
+            obfs_password: None,
+            sni: None,
+            alpn: Vec::new(),
+            skip_cert_verify: true,
+        });
+        assert!(err.is_err());
     }
 }

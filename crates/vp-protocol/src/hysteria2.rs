@@ -410,6 +410,31 @@ impl Drop for Hysteria2UdpDemuxer {
     }
 }
 
+/// 按区间列表随机抽取端口，无区间时返回默认端口（hy1/hy2 端口跳跃共用）
+pub(crate) fn pick_port_from_ranges(default_port: u16, ranges: &[(u16, u16)]) -> u16 {
+    if ranges.is_empty() {
+        return default_port;
+    }
+    let total: u32 = ranges
+        .iter()
+        .map(|(s, e)| (*e as u32) - (*s as u32) + 1)
+        .sum();
+    if total == 0 {
+        return default_port;
+    }
+    let mut rnd = [0u8; 4];
+    vp_common::rand_bytes(&mut rnd);
+    let mut offset = u32::from_le_bytes(rnd) % total;
+    for &(s, e) in ranges {
+        let span = (e as u32) - (s as u32) + 1;
+        if offset < span {
+            return s + (offset as u16);
+        }
+        offset -= span;
+    }
+    default_port
+}
+
 pub fn parse_port_ranges(spec: &str) -> Vec<(u16, u16)> {
     let mut out = Vec::new();
     for seg in spec.split(',') {
@@ -495,28 +520,7 @@ impl Hysteria2Outbound {
     }
 
     fn pick_port(&self) -> u16 {
-        if self.port_ranges.is_empty() {
-            return self.port;
-        }
-        let total: u32 = self
-            .port_ranges
-            .iter()
-            .map(|(s, e)| (*e as u32) - (*s as u32) + 1)
-            .sum();
-        if total == 0 {
-            return self.port;
-        }
-        let mut rnd = [0u8; 4];
-        vp_common::rand_bytes(&mut rnd);
-        let mut offset = u32::from_le_bytes(rnd) % total;
-        for &(s, e) in &self.port_ranges {
-            let span = (e as u32) - (s as u32) + 1;
-            if offset < span {
-                return s + (offset as u16);
-            }
-            offset -= span;
-        }
-        self.port
+        pick_port_from_ranges(self.port, &self.port_ranges)
     }
 
     async fn connect_quic(&self) -> Result<(quinn::Connection, quinn::Endpoint)> {

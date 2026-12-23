@@ -55,6 +55,8 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vpcore-ci-${{ matrix.os }}
 
       # ipstack 的 build.rs 在 Windows 会把 wintun.dll 拷贝到 target/<profile>/examples/
       # 但不创建父目录——全新 CI target 目录必然 NotFound (os error 3)。此处预建。

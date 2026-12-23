@@ -1,3 +1,14 @@
+# 🚀 VP_Core v1.7.15 发布说明 / Release Notes：Hysteria v1 协议完善（wechat-video / 端口跳跃）与 Hysteria1Inbound 服务端入站
+
+> **"完善 Hysteria v1 出站协议支持（新增 `wechat-video` 伪装、端口跳跃与非零默认速率，修复带混淆 `AsyncUdpSocket` Waker 死锁缺陷），并新增 `Hysteria1Inbound` 服务端入站与双向跨内核实测验证。"**
+
+### 🌐 Hysteria v1 协议与传输层升级（`vp-protocol`, `vp-config`, `vp-ir`, `vp-dsl`, `vp-app`）
+- **修复混淆 Socket Waker 死锁与零速率握手拒绝**：修复 `Hy1UdpSocket::poll_recv` 在 `WouldBlock` / Windows `ConnectionReset` 下未重新注册 `poll_recv_ready` 导致的 QUIC 握手超时缺陷；在 `Hysteria1Outbound::new` 中为未配置或填 `0` 的 `up`/`down` 兜底默认速率（上行 `100 Mbps` / 下行 `500 Mbps`），防止服务端因 `SendBPS==0 || RecvBPS==0` 拒绝握手；修复空 `sni` 与 UDP 分片越界风险并补齐出站分片发送。
+- **支持 `wechat-video` 与端口跳跃**：为 `Hysteria1Cfg` 与 `OutboundKind::Hysteria` 补充 `protocol` / `ports` / `hop_interval` 支持，兼容 `wechat-video`（外层 13 字节包头 + 可选 XPlus 混淆）与多端口跳跃，明确拦截 `faketcp`；订阅解析补充 `protocol` / `obfs` 透传，配置解析器增加 UTF-8 BOM 自动剥离。
+- **新增 `Hysteria1Inbound` 服务端入站（`vp-protocol`, `vp-app`）**：在 `build_listener` 接入 `type: hysteria`（`hy` / `hysteria1`）入站监听，支持 `users` / `user_configs` 认证与限速配额、`udp` / `wechat-video`、XPlus 混淆与自定义 ALPN（默认 `["h3", "hysteria"]`），已通过与 Mihomo v1.19.35 的真实跨进程互测。
+
+---
+
 # 🚀 VP_Core v1.7.14 发布说明 / Release Notes：REALITY 后量子密钥交换 X25519MLKEM768、RSA 验签修复与 Release 构建瘦身
 
 > **"支持 REALITY / uTLS 后量子混合密钥交换 `X25519MLKEM768`（`0x11ec`），修复 TLS 1.3 `CertificateVerify` 对 RSA 证书 SPKI 包装层解析错误导致 VLESS/REALITY 握手失败的缺陷，加固 DER 边界检查与共享点贡献性校验，并优化 Release 产物清单与 CI 执行效率。"**

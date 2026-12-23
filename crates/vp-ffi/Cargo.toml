@@ -8,7 +8,7 @@ description = "VP_Core C-ABI FFI bridge for Android JNI, iOS Swift, and embedded
 
 [lib]
 name = "vpcore"
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 vp-common = { workspace = true }

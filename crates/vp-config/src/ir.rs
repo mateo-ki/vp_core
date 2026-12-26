@@ -462,6 +462,7 @@ impl From<VpIr> for Config {
             block_asn: ir.security.block_asn,
             rrl,
             knock,
+            unified_delay: None,
         }
     }
 }

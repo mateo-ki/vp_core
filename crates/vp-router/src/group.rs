@@ -1,7 +1,7 @@
 //! 策略组：selector / url-test / fallback / load-balance / relay。
 //! 组本身实现 Outbound，天然支持嵌套（构建期保证无环）。
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -120,6 +120,7 @@ pub struct Group {
     lazy: bool,
     lb_strategy: LbStrategy,
     fallback: Option<Arc<dyn Outbound>>,
+    unified_delay: AtomicBool,
 }
 
 impl Group {
@@ -154,7 +155,12 @@ impl Group {
             lazy: spec.lazy,
             lb_strategy: spec.lb_strategy,
             fallback,
+            unified_delay: AtomicBool::new(true),
         })
+    }
+
+    pub fn set_unified_delay(&self, enabled: bool) {
+        self.unified_delay.store(enabled, Ordering::Relaxed);
     }
 
     pub fn name(&self) -> Arc<str> {
@@ -332,7 +338,9 @@ impl Group {
             .ok_or_else(|| Error::Other(format!("成员 {member:?} 不存在")))?;
         let target_url = url.unwrap_or(&self.test_url);
         let timeout_dur = timeout.unwrap_or_else(|| Duration::from_secs(5));
-        let ms = url_test_outbound_with_timeout(&self.members[i], target_url, timeout_dur).await;
+        let unified = self.unified_delay.load(Ordering::Relaxed);
+        let ms = url_test_outbound_with_options(&self.members[i], target_url, timeout_dur, unified)
+            .await;
         let (ok, res_ms) = match ms {
             Ok(dur_ms) => (true, dur_ms),
             Err(_) => (false, 0),
@@ -402,7 +410,8 @@ impl Group {
         if n == 0 {
             return;
         }
-        let target = match ProbeTarget::build(&self.test_url) {
+        let unified = self.unified_delay.load(Ordering::Relaxed);
+        let target = match ProbeTarget::build_with_unified_delay(&self.test_url, unified) {
             Ok(t) => Arc::new(t),
             Err(e) => {
                 warn!("策略组 {} 测速 URL 非法: {e}", self.name);
@@ -432,18 +441,13 @@ impl Group {
                         break;
                     }
                     let m = members[i].clone();
-                    // 并发名额与探测共享同一超时预算：排不上队按失败处理，不无限等待
+                    // 后台健康检查先等待信号量名额再计时，多组并发时不提前放弃未探测成员
                     let budget = Duration::from_secs(5);
-                    let deadline = tokio::time::Instant::now() + budget;
-                    let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
-                        Ok(Ok(p)) => Some(p),
-                        _ => {
-                            results[i].store(u32::MAX, Ordering::Relaxed);
-                            continue;
-                        }
+                    let Ok(_permit) = sem.acquire().await else {
+                        results[i].store(u32::MAX, Ordering::Relaxed);
+                        continue;
                     };
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let ms = match probe_target(&m, &target, left).await {
+                    let ms = match probe_target(&m, &target, budget).await {
                         Ok(d) => (d.as_millis() as u32).max(1),
                         Err(_) => u32::MAX,
                     };
@@ -579,10 +583,16 @@ pub struct ProbeTarget {
     pub dst: DstAddr,
     pub is_https: bool,
     pub req_bytes: Arc<Vec<u8>>,
+    pub unified_delay: bool,
+    pub warmup_req_bytes: Arc<Vec<u8>>,
 }
 
 impl ProbeTarget {
     pub fn build(url: &str) -> Result<Self> {
+        Self::build_with_unified_delay(url, true)
+    }
+
+    pub fn build_with_unified_delay(url: &str, unified_delay: bool) -> Result<Self> {
         let (host, port, path) = parse_test_url(url)?;
         let is_https = port == 443 || url.starts_with("https://");
         let dst = DstAddr::new(host.clone(), port);
@@ -590,12 +600,22 @@ impl ProbeTarget {
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: vpcore/health\r\nConnection: close\r\n\r\n"
         );
+        let warmup_req_bytes = if unified_delay {
+            let warmup = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: vpcore/health\r\nConnection: keep-alive\r\n\r\n"
+            );
+            Arc::new(warmup.into_bytes())
+        } else {
+            Arc::new(Vec::new())
+        };
         Ok(Self {
             host,
             port,
             dst,
             is_https,
             req_bytes: Arc::new(req.into_bytes()),
+            unified_delay,
+            warmup_req_bytes,
         })
     }
 }
@@ -645,11 +665,21 @@ pub async fn url_test_outbound_with_timeout(
     url: &str,
     timeout: Duration,
 ) -> Result<u32> {
-    let target = ProbeTarget::build(url)?;
-    let deadline = tokio::time::Instant::now() + timeout;
-    // Queue time counts towards the same deadline as both attempts.
+    url_test_outbound_with_options(o, url, timeout, true).await
+}
+
+/// 对任意独立出站节点执行 URL 延迟探测（可显式控制是否开启 `unified-delay` Keep-Alive 暖连接计时）
+pub async fn url_test_outbound_with_options(
+    o: &Arc<dyn Outbound>,
+    url: &str,
+    timeout: Duration,
+    unified_delay: bool,
+) -> Result<u32> {
+    let target = ProbeTarget::build_with_unified_delay(url, unified_delay)?;
+    // 排队获取信号量名额后才开始扣减单节点超时预算，防止并发测速时后续节点在队列里白白耗尽超时
     let sem = global_probe_semaphore().clone();
-    let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
+    let queue_wait = timeout.max(Duration::from_secs(10));
+    let _permit = match tokio::time::timeout(queue_wait, sem.acquire()).await {
         Ok(Ok(p)) => Some(p),
         _ => {
             return Err(Error::Io(std::io::Error::new(
@@ -659,6 +689,7 @@ pub async fn url_test_outbound_with_timeout(
         }
     };
 
+    let deadline = tokio::time::Instant::now() + timeout;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let (primary_budget, fallback_url) = probe_plan(&target.host, remaining);
     match probe_target(o, &target, primary_budget).await {
@@ -670,7 +701,7 @@ pub async fn url_test_outbound_with_timeout(
                 return Err(primary_err);
             }
             if let Some(fb) = fallback_url {
-                if let Ok(fb_target) = ProbeTarget::build(fb) {
+                if let Ok(fb_target) = ProbeTarget::build_with_unified_delay(fb, unified_delay) {
                     if let Ok(d) = probe_target(o, &fb_target, left).await {
                         return Ok((d.as_millis() as u32).max(1));
                     }
@@ -686,7 +717,125 @@ pub async fn url_test_outbound(o: &Arc<dyn Outbound>, url: &str) -> Result<u32> 
     url_test_outbound_with_timeout(o, url, Duration::from_secs(5)).await
 }
 
-/// 通过预编译的目标与静态字节高效探测指定出站（零格式化开销，精准计时）
+async fn read_http_head(stream: &mut dyn ProxyStream) -> Result<(Vec<u8>, usize, bool)> {
+    let mut head = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(Error::Io(std::io::Error::other(
+                "probe: 连接在响应头结束前被对端关闭",
+            )));
+        }
+        head.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok((head, pos + 4, true));
+        }
+        if head.len() > 8192 {
+            let len = head.len();
+            return Ok((head, len, false));
+        }
+    }
+}
+
+fn parse_http_status(head: &[u8]) -> Result<u16> {
+    let line_end = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(head.len().min(255));
+    let status_line = String::from_utf8_lossy(&head[..line_end]);
+    let code = status_line
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    match code {
+        Some(c) if (200..400).contains(&c) => Ok(c),
+        Some(c) => Err(Error::Io(std::io::Error::other(format!(
+            "probe: HTTP {c}（{status_line}）"
+        )))),
+        None => Err(Error::Io(std::io::Error::other(format!(
+            "probe: 响应非 HTTP 格式（{status_line}）"
+        )))),
+    }
+}
+
+async fn can_reuse_after_resp1(
+    stream: &mut dyn ProxyStream,
+    head: &[u8],
+    body_start: usize,
+    has_header_end: bool,
+    code: u16,
+) -> bool {
+    if !has_header_end || body_start < 4 || body_start > head.len() {
+        return false;
+    }
+    let header_block = String::from_utf8_lossy(&head[..body_start - 4]);
+    let mut lines = header_block.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let is_http_10 = status_line.starts_with("HTTP/1.0");
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+    let mut has_transfer_encoding = false;
+    let mut content_length: Option<usize> = None;
+    let mut content_length_conflict = false;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("connection") {
+            let low = val.to_ascii_lowercase();
+            if low.contains("close") {
+                conn_close = true;
+            }
+            if low.contains("keep-alive") {
+                conn_keep_alive = true;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            match val.parse::<usize>() {
+                Ok(n) => {
+                    if content_length.is_some_and(|prev| prev != n) {
+                        content_length_conflict = true;
+                    } else {
+                        content_length = Some(n);
+                    }
+                }
+                Err(_) => content_length_conflict = true,
+            }
+        }
+    }
+    if conn_close
+        || (is_http_10 && !conn_keep_alive)
+        || has_transfer_encoding
+        || content_length_conflict
+    {
+        return false;
+    }
+    if matches!(code, 204 | 304) {
+        return head.len() == body_start;
+    }
+    let Some(cl) = content_length else {
+        return false;
+    };
+    if cl > 65536 {
+        return false;
+    }
+    let already = head.len() - body_start;
+    if already > cl {
+        return false;
+    }
+    let remaining = cl - already;
+    if remaining == 0 {
+        return true;
+    }
+    let mut drain = vec![0u8; remaining];
+    stream.read_exact(&mut drain).await.is_ok()
+}
+
+/// 通过预编译的目标与静态字节高效探测指定出站（支持 `unified-delay` 复用 Keep-Alive 剔除握手开销）
 async fn probe_target(
     o: &Arc<dyn Outbound>,
     target: &ProbeTarget,
@@ -694,54 +843,54 @@ async fn probe_target(
 ) -> Result<Duration> {
     tokio::time::timeout(timeout, async {
         let sess = Session::new_tcp("healthcheck".into(), None, target.dst.clone());
-        let started = std::time::Instant::now();
+        let total_started = std::time::Instant::now();
         let stream = o.connect_stream(&sess, &target.dst).await?;
         let mut stream: Box<dyn ProxyStream> = if target.is_https {
             vp_transport::tls::connect_tls(stream, &target.host, false, None).await?
         } else {
             stream
         };
-        stream.write_all(&target.req_bytes).await?;
+        let req1_started = std::time::Instant::now();
+        let req1 = if target.unified_delay && !target.warmup_req_bytes.is_empty() {
+            &target.warmup_req_bytes
+        } else {
+            &target.req_bytes
+        };
+        stream.write_all(req1).await?;
         stream.flush().await?;
-        // 读到响应头结束为止（此前只读 1 字节：被劫持的拦截页/403 响应也算"活着"）
-        let mut head = Vec::with_capacity(512);
-        let mut chunk = [0u8; 512];
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                return Err(Error::Io(std::io::Error::other(
-                    "probe: 连接在响应头结束前被对端关闭",
-                )));
-            }
-            head.extend_from_slice(&chunk[..n]);
-            if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 8192 {
-                break;
+        let (head1, body_start1, has_end1) = read_http_head(&mut *stream).await?;
+        let code1 = parse_http_status(&head1)?;
+        let req1_rtt = req1_started.elapsed();
+        if !target.unified_delay {
+            return Ok(total_started.elapsed());
+        }
+        let budget_left = timeout.saturating_sub(total_started.elapsed());
+        if budget_left >= Duration::from_millis(50) && budget_left >= req1_rtt / 2 {
+            // 为 Keep-Alive 排空 + 第 2 次 GET 单独加子超时，防止外层 timeout 在第 2 轮超时时
+            // 反手把已经成功的第 1 轮探测覆盖成失败
+            let req2_budget = budget_left.saturating_sub(Duration::from_millis(15));
+            if let Ok(Some(req2_rtt)) = tokio::time::timeout(req2_budget, async {
+                if !can_reuse_after_resp1(&mut *stream, &head1, body_start1, has_end1, code1).await
+                {
+                    return None;
+                }
+                let req2_started = std::time::Instant::now();
+                if stream.write_all(&target.req_bytes).await.is_ok() && stream.flush().await.is_ok()
+                {
+                    if let Ok((head2, _, _)) = read_http_head(&mut *stream).await {
+                        if parse_http_status(&head2).is_ok() {
+                            return Some(req2_started.elapsed());
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            {
+                return Ok(req2_rtt);
             }
         }
-        // 解析状态行 "HTTP/1.x NNN ..."：仅 2xx/3xx 视为健康
-        let line_end = head
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .unwrap_or(head.len().min(255));
-        let status_line = String::from_utf8_lossy(&head[..line_end]);
-        let code = status_line
-            .split(' ')
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok());
-        match code {
-            Some(c) if (200..400).contains(&c) => {}
-            Some(c) => {
-                return Err(Error::Io(std::io::Error::other(format!(
-                    "probe: HTTP {c}（{status_line}）"
-                ))));
-            }
-            None => {
-                return Err(Error::Io(std::io::Error::other(format!(
-                    "probe: 响应非 HTTP 格式（{status_line}）"
-                ))));
-            }
-        }
-        Ok(started.elapsed())
+        Ok(req1_rtt)
     })
     .await
     .map_err(|_| {
@@ -1208,6 +1357,8 @@ mod tests {
             req_bytes: Arc::new(
                 b"HEAD / HTTP/1.1\r\nHost: probe.local\r\nConnection: close\r\n\r\n".to_vec(),
             ),
+            unified_delay: false,
+            warmup_req_bytes: Arc::new(Vec::new()),
         }
     }
 
@@ -1485,5 +1636,233 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(jump_index(k, 7), a);
         }
+    }
+
+    struct DelayedKeepAliveOutbound {
+        name: Arc<str>,
+        connect_delay: Duration,
+        close_after_first: bool,
+    }
+
+    #[async_trait]
+    impl Outbound for DelayedKeepAliveOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn connect_stream(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+        ) -> Result<Box<dyn ProxyStream>> {
+            tokio::time::sleep(self.connect_delay).await;
+            let (a, mut b) = tokio::io::duplex(4096);
+            let close_after_first = self.close_after_first;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if b.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = b
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                if close_after_first {
+                    return;
+                }
+                if b.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = b
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+            Ok(Box::new(a))
+        }
+
+        async fn connect_over(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+            underlying: Box<dyn ProxyStream>,
+        ) -> Result<Box<dyn ProxyStream>> {
+            Ok(underlying)
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn connect_packet(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+        ) -> Result<Box<dyn PacketConn>> {
+            Err(Error::Unsupported("mock".into()))
+        }
+
+        fn remote_addr(&self) -> Option<(String, u16)> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_unified_delay_excludes_cold_connect_and_measures_second_get() {
+        let ob: Arc<dyn Outbound> = Arc::new(DelayedKeepAliveOutbound {
+            name: "slow-dial".into(),
+            connect_delay: Duration::from_millis(240),
+            close_after_first: false,
+        });
+        let unified_ms = url_test_outbound_with_options(
+            &ob,
+            "http://example.test/generate_204",
+            Duration::from_secs(2),
+            true,
+        )
+        .await
+        .expect("unified-delay probe should succeed");
+        assert!(
+            unified_ms < 160,
+            "unified-delay 应剔除 240ms 冷建连耗时，实测={unified_ms}ms"
+        );
+
+        let cold_ms = url_test_outbound_with_options(
+            &ob,
+            "http://example.test/generate_204",
+            Duration::from_secs(2),
+            false,
+        )
+        .await
+        .expect("cold probe should succeed");
+        assert!(
+            cold_ms >= 230,
+            "关闭 unified-delay 时应包含 240ms 冷建连耗时，实测={cold_ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_unified_delay_falls_back_when_server_closes_after_first_response() {
+        let ob: Arc<dyn Outbound> = Arc::new(DelayedKeepAliveOutbound {
+            name: "no-keepalive".into(),
+            connect_delay: Duration::from_millis(220),
+            close_after_first: true,
+        });
+        let ms = url_test_outbound_with_options(
+            &ob,
+            "http://example.test/generate_204",
+            Duration::from_secs(2),
+            true,
+        )
+        .await
+        .expect("closing after first response should fall back to first RTT instead of failing");
+        assert!(
+            ms < 160,
+            "首包后断连降级计时也应排除冷建连耗时，实测={ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_semaphore_queue_wait_does_not_eat_node_timeout() {
+        let sem = global_probe_semaphore().clone();
+        let mut held = Vec::new();
+        while let Ok(p) = sem.clone().try_acquire_owned() {
+            held.push(p);
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            drop(held);
+        });
+        let ob: Arc<dyn Outbound> = Arc::new(DelayedKeepAliveOutbound {
+            name: "queued".into(),
+            connect_delay: Duration::from_millis(180),
+            close_after_first: false,
+        });
+        let ms = url_test_outbound_with_options(
+            &ob,
+            "http://example.test/generate_204",
+            Duration::from_millis(320),
+            true,
+        )
+        .await
+        .expect("queue wait should not consume probe timeout budget");
+        assert!(ms < 160, "实测={ms}ms");
+    }
+
+    struct SlowSecondGetOutbound {
+        name: Arc<str>,
+    }
+
+    #[async_trait]
+    impl Outbound for SlowSecondGetOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn connect_stream(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+        ) -> Result<Box<dyn ProxyStream>> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (a, mut b) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if b.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let _ = b
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = b.read(&mut buf).await;
+                // 第 2 次 GET 故意超时不回包
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+            Ok(Box::new(a))
+        }
+
+        async fn connect_over(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+            underlying: Box<dyn ProxyStream>,
+        ) -> Result<Box<dyn ProxyStream>> {
+            Ok(underlying)
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn connect_packet(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+        ) -> Result<Box<dyn PacketConn>> {
+            Err(Error::Unsupported("mock".into()))
+        }
+
+        fn remote_addr(&self) -> Option<(String, u16)> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_unified_delay_returns_req1_when_req2_hits_sub_timeout() {
+        let ob: Arc<dyn Outbound> = Arc::new(SlowSecondGetOutbound {
+            name: "slow-req2".into(),
+        });
+        let ms = url_test_outbound_with_options(
+            &ob,
+            "http://example.test/generate_204",
+            Duration::from_millis(420),
+            true,
+        )
+        .await
+        .expect(
+            "req1 already succeeded; req2 hang must fall back to req1_rtt instead of timing out",
+        );
+        assert!(ms < 180, "实测={ms}ms");
     }
 }

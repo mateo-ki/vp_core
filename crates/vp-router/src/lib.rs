@@ -52,6 +52,8 @@ pub struct Router {
     route_cache_enabled: bool,
     /// 健康检查等后台任务句柄：热替换时 abort，防止旧 Router 任务滞留
     background_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// 是否启用 unified-delay 探测（仅计入 Keep-Alive 复用后的 HTTP 往返，剔除冷建连握手）
+    unified_delay: std::sync::atomic::AtomicBool,
 }
 
 /// 缓存命中的决策值：(出站, 规则命中)
@@ -187,6 +189,7 @@ impl Router {
             ipv6: spec.ipv6,
             global_outbound,
             background_tasks,
+            unified_delay: std::sync::atomic::AtomicBool::new(true),
         });
         Ok(router)
     }
@@ -221,6 +224,15 @@ impl Router {
             .await
     }
 
+    /// 配置本路由器及旗下全部策略组是否启用 `unified-delay` 测速
+    pub fn set_unified_delay(&self, enabled: bool) {
+        self.unified_delay
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        for g in self.groups.values() {
+            g.set_unified_delay(enabled);
+        }
+    }
+
     /// 对指定节点（或策略组）执行带自定义超时的延迟测试，并将结果同步回填到包含该节点的所有策略组
     pub async fn url_test_node_with_timeout(
         &self,
@@ -233,7 +245,10 @@ impl Router {
             .get(name)
             .cloned()
             .ok_or_else(|| vp_common::Error::Other(format!("节点 {name:?} 不存在")))?;
-        let res = group::url_test_outbound_with_timeout(&ob, url, timeout).await;
+        let unified = self
+            .unified_delay
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let res = group::url_test_outbound_with_options(&ob, url, timeout, unified).await;
         let ms_opt = res.as_ref().ok().copied();
         for g in self.groups.values() {
             g.record_member_probe_result(name, ms_opt);
@@ -279,6 +294,10 @@ impl Router {
             ipv6: self.ipv6,
             global_outbound: self.global_outbound.clone(),
             background_tasks,
+            unified_delay: std::sync::atomic::AtomicBool::new(
+                self.unified_delay
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
         })
     }
 
@@ -303,6 +322,10 @@ impl Router {
             ipv6: self.ipv6,
             global_outbound: self.global_outbound.clone(),
             background_tasks,
+            unified_delay: std::sync::atomic::AtomicBool::new(
+                self.unified_delay
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
         })
     }
 

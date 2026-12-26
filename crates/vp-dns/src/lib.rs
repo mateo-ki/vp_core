@@ -1232,6 +1232,12 @@ impl Resolver {
                 }
             }
         }
+        fn is_fake_ip(ip: IpAddr, local_pool: Option<&FakeIpPool>) -> bool {
+            matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+                || local_pool.is_some_and(|pool| pool.contains(ip))
+                || get_global_fake_ip_pool().is_some_and(|pool| pool.contains(ip))
+        }
+
         let qtype = if ipv6 { QType::Aaaa } else { QType::A };
         // 优先使用纯 UDP bootstrap_servers (default-nameserver: 223.5.5.5 / 119.29.29.29 等)
         if !self.bootstrap_servers.is_empty() {
@@ -1258,11 +1264,45 @@ impl Resolver {
                 }
             }
         }
-        // 降级使用系统快速并发解析
-        let ips = Self::system_lookup(domain).await?;
-        if !ips.is_empty() {
+        // 次选配置里直连的纯 UDP nameserver（免除调用方未填 default-nameserver 时直接退回系统解析）
+        let direct_udp_servers: Vec<ServerAddr> = self
+            .servers
+            .iter()
+            .filter(|s| s.proto == Proto::Udp && s.addr.is_some() && s.detour.is_none())
+            .cloned()
+            .collect();
+        if !direct_udp_servers.is_empty()
+            && let Ok(r) =
+                Self::query_servers(&direct_udp_servers, domain, qtype, &QueryCtx::direct(&[]))
+                    .await
+            && !r.ips.is_empty()
+        {
+            let ips = Arc::new(r.ips);
+            self.cache_store(key, ips.clone(), r.min_ttl);
+            return Ok(ips);
+        }
+        // 降级使用系统快速并发解析：过滤 Fake-IP 并按请求的地址族筛选，避免 `(domain, true)` 缓存混入 IPv4
+        let raw_ips = Self::system_lookup(domain).await?;
+        let real_ips: Vec<IpAddr> = raw_ips
+            .iter()
+            .copied()
+            .filter(|&ip| {
+                !is_fake_ip(ip, self.fake_ip.as_deref())
+                    && if ipv6 { ip.is_ipv6() } else { ip.is_ipv4() }
+            })
+            .collect();
+        if !real_ips.is_empty() {
+            let ips = Arc::new(real_ips);
             self.cache_store(key, ips.clone(), MIN_TTL);
             return Ok(ips);
+        }
+        if raw_ips
+            .iter()
+            .any(|&ip| is_fake_ip(ip, self.fake_ip.as_deref()))
+        {
+            return Err(Error::Dns(format!(
+                "节点域名 {domain} 系统解析仅返回 Fake-IP（疑似开启了 TUN，请检查上游 UDP DNS 连通性）"
+            )));
         }
         Err(Error::Dns(format!("节点域名 {domain} 未解析到有效 IP")))
     }

@@ -1,3 +1,14 @@
+# 🚀 VP_Core v1.7.20 发布说明 / Release Notes：`unified-delay` Keep-Alive 测速对齐、纯测速节点 DNS 注入与 Fake-IP 隔离修复（#13）
+
+> **"原生接入并默认启用 `unified-delay` Keep-Alive 暖连接测速（剔除冷建连与 TLS 握手耗时），同步修复 `vpcore test` 跳过内置节点 DNS 注入、系统 DNS 返回宿主 TUN Fake-IP（`198.18.x.x`）以及信号量排队侵蚀超时引发的偶发全节点超时问题。"**
+
+### ⚡ 测速准确性与稳定性修复（`vp-router`, `vp-config`, `vp-app`, `vp-dns`, `vp-transport`）
+- **新增并默认启用 `unified-delay` Keep-Alive 测速（#13）**：`Config` 新增 `unified-delay` 配置项（默认 `true`，支持 `unified-delay: false` 关闭）；`probe_target` 先完成冷建连、TLS 与首包校验（并按 RFC 9110 / `Content-Length` 安全排空），再对复用连接上的第 2 次 GET 往返计时，若对端首包后关连或第 2 轮触及子超时则平滑降级返回第 1 轮 POST-connect RTT。
+- **修复 `vpcore test` 跳失内置节点 DNS 与 `ipv6: true` 单栈回落（#13）**：拆出 `assemble_cfg(..., install_globals)` 控制，确保非监听/纯测速模式（`App::start(..., false)`）同样注入 `global_node_resolver` 与 TLS 全局解析器（仅 `assemble_for_reload` / `commit_reload_locked` 保持延后提交）；`global_ipv6` 开启时并发查询节点域名的 `A` 与 `AAAA`，避免纯 IPv4 节点域名因 `AAAA` 为空掉入系统解析。
+- **Fake-IP 黑洞过滤与信号量队列隔离**：`resolve_node_domain` 次选配置中的直连 UDP `nameserver` 并按请求地址族过滤 `system_lookup` 结果；`vp-dns` 与 `vp-transport` 系统解析回落统一过滤 `198.18.0.0/15` 与本地/全局 Fake-IP 池地址；`url_test_outbound_with_options` 与 `Group::probe_all` 改为先获取全局信号量许可再开始扣减节点超时预算。
+
+---
+
 # 🚀 VP_Core v1.7.19 发布说明 / Release Notes：WireGuard IPv6 SACK/重组窗口修复、DNS 并发重入修复与多用户热重载支持
 
 > **"升级 `smoltcp` 至 `0.12` 修复主动建连缺失 TCP SACK 导致跨洋 WireGuard 隧道大页面卡顿的问题，扩展乱序重组窗口并缩短 `NoCurrentSession` 重握手退避；修复多并发 DoH 拨号递归与平滑热重载多用户同步缺陷。"**

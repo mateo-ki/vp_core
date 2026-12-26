@@ -682,6 +682,7 @@ impl App {
             fmt,
             base_dir.to_path_buf(),
             start_listeners,
+            true,
             None,
             tun_fd,
         )
@@ -715,6 +716,7 @@ impl App {
             fmt,
             base_dir,
             start_listeners,
+            true,
             Some(config_path.to_path_buf()),
             None,
         )
@@ -725,7 +727,7 @@ impl App {
         Ok(app)
     }
 
-    /// 热重载用：仅重建（不启动监听），返回新 App 供 router 替换
+    /// 热重载用：仅重建（不启动监听、不提前篡改进程全局状态），返回新 App 供 router 替换
     pub async fn assemble_for_reload(
         text: &str,
         fmt: vp_config::Format,
@@ -735,6 +737,7 @@ impl App {
             text.to_string(),
             fmt,
             base_dir.to_path_buf(),
+            false,
             false,
             None,
             None,
@@ -1086,6 +1089,7 @@ async fn commit_reload_locked(
         new_cfg.clone(),
         new_dir.clone(),
         false,
+        false,
         None,
         old_pool.clone(),
     ))
@@ -1225,8 +1229,15 @@ impl App {
                 errs.join("\n  - ")
             )));
         }
-        let app =
-            Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None, None).await?;
+        let app = Self::assemble_cfg(
+            cfg,
+            base_dir.to_path_buf(),
+            start_listeners,
+            true,
+            None,
+            None,
+        )
+        .await?;
         if start_listeners {
             app.start_background_tasks();
         }
@@ -1238,6 +1249,7 @@ impl App {
         fmt: Format,
         base_dir: PathBuf,
         start_listeners: bool,
+        install_globals: bool,
         config_path: Option<std::path::PathBuf>,
         tun_fd: Option<i32>,
     ) -> Result<Arc<App>> {
@@ -1260,13 +1272,22 @@ impl App {
             fmt,
             base_dir: base_dir.clone(),
         };
-        Self::assemble_cfg(cfg, base_dir, start_listeners, Some(meta), None).await
+        Self::assemble_cfg(
+            cfg,
+            base_dir,
+            start_listeners,
+            install_globals,
+            Some(meta),
+            None,
+        )
+        .await
     }
 
     async fn assemble_cfg(
         cfg: vp_config::Config,
         base_dir: PathBuf,
         start_listeners: bool,
+        install_globals: bool,
         initial_meta: Option<ConfigMeta>,
         prior_pool: Option<Arc<vp_dns::FakeIpPool>>,
     ) -> Result<Arc<App>> {
@@ -1293,7 +1314,7 @@ impl App {
             Relaxed,
         );
 
-        if let Some(tuning) = &cfg.tuning {
+        if install_globals && let Some(tuning) = &cfg.tuning {
             let rcv = tuning.so_rcvbuf.or(tuning.socket_buffer_size).unwrap_or(0);
             let snd = tuning.so_sndbuf.or(tuning.socket_buffer_size).unwrap_or(0);
             let nodelay = tuning.tcp_nodelay;
@@ -1310,13 +1331,17 @@ impl App {
         }
 
         if let Some(mark) = cfg.routing_mark {
-            vp_transport::set_routing_mark(mark);
-        } else if start_listeners {
+            if install_globals {
+                vp_transport::set_routing_mark(mark);
+            }
+        } else if install_globals {
             vp_transport::set_routing_mark(0);
         }
         if cfg.interface_name.is_some() {
-            vp_transport::set_bind_interface_name(cfg.interface_name.clone());
-        } else if start_listeners {
+            if install_globals {
+                vp_transport::set_bind_interface_name(cfg.interface_name.clone());
+            }
+        } else if install_globals {
             vp_transport::set_bind_interface_name(None);
         }
 
@@ -1325,7 +1350,7 @@ impl App {
             load_geoip(&base_dir, cfg.geoip_url.as_deref()),
             load_asn(&base_dir, cfg.asn_url.as_deref()),
         );
-        if start_listeners {
+        if install_globals {
             if let Some(ref db) = geosite {
                 vp_dns::set_global_geosite_db(Some(Arc::new(db.clone())));
             }
@@ -1353,7 +1378,7 @@ impl App {
         } else {
             None
         };
-        if start_listeners {
+        if install_globals {
             vp_dns::set_global_fake_ip_pool(global_fake_pool.clone());
         }
 
@@ -1426,9 +1451,10 @@ impl App {
             cfg.dns.fake_ip_filter.clone(),
             cfg.dns.is_ipv6(cfg.ipv6),
         ));
-        if start_listeners {
+        if install_globals {
             // 节点自身的域名拨号优先使用 proxy-server-nameserver（不走 respect-rules，防代理环路），
             // 否则退回主解析器（内建 IN_DNS_DIAL 重入保护）。
+            // 即使处于纯测速（start_listeners=false）模式也必须注入，否则 OS 解析会返回 host TUN Fake-IP (198.18.x.x) 导致全部节点超时。
             vp_transport::set_global_node_resolver(
                 node_resolver.clone(),
                 cfg.dns.is_ipv6(cfg.ipv6),
@@ -1565,6 +1591,7 @@ impl App {
             ipv6: cfg.ipv6,
             start_health_checks: start_listeners,
         })?;
+        router.set_unified_delay(cfg.unified_delay_enabled());
 
         let router_handle = Arc::new(RouterHandle::new(router));
         // 绑定路由器 DNS 出站拨号器：`dns.respect-rules: true` 或 `#PROXY` 等 `#detour` 片段

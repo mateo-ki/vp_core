@@ -904,14 +904,30 @@ pub async fn resolve_node_addrs_with_opts(
                     addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
                 }
             }
-            None => match resolver.resolve_node_domain(host, global_ipv6).await {
-                Ok(ips) if !ips.is_empty() => {
-                    addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+            None => match global_ipv6 {
+                true => {
+                    // ipv6 开启时节点域名仍可能是纯 A 记录（仅 IPv4 接入点）；
+                    // 并发查 A 与 AAAA，避免 AAAA 为空时退回系统 DNS 拿到宿主 TUN Fake-IP。
+                    let (r4, r6) = tokio::join!(
+                        resolver.resolve_node_domain(host, false),
+                        resolver.resolve_node_domain(host, true)
+                    );
+                    if let Ok(ips) = r6 {
+                        addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                    }
+                    if let Ok(ips) = r4 {
+                        addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                    }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!("节点域名 {host} 内置 UDP DNS 未命中，回退系统解析: {e}");
-                }
+                false => match resolver.resolve_node_domain(host, false).await {
+                    Ok(ips) if !ips.is_empty() => {
+                        addrs.extend(ips.iter().copied().map(|ip| SocketAddr::new(ip, port)));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::debug!("节点域名 {host} 内置 UDP DNS 未命中，回退系统解析: {e}");
+                    }
+                },
             },
         }
         if let Some(iv) = ip_version {
@@ -919,10 +935,27 @@ pub async fn resolve_node_addrs_with_opts(
         }
     }
 
-    // 2) 仅在内置 DNS 未配置或未解析到满足策略的地址时，回退至系统解析
+    // 2) 仅在内置 DNS 未配置或未解析到满足策略的地址时，回退至系统解析（过滤 198.18.0.0/15 Fake-IP）
     if addrs.is_empty() {
         match tokio::net::lookup_host((host, port)).await {
-            Ok(it) => addrs.extend(it),
+            Ok(it) => {
+                let mut saw_fake_ip = false;
+                for sa in it {
+                    let is_fake = matches!(sa.ip(), IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+                        || vp_dns::get_global_fake_ip_pool()
+                            .is_some_and(|pool| pool.contains(sa.ip()));
+                    if is_fake {
+                        saw_fake_ip = true;
+                    } else {
+                        addrs.push(sa);
+                    }
+                }
+                if addrs.is_empty() && saw_fake_ip {
+                    return Err(vp_common::Error::Dns(format!(
+                        "解析 {host} 仅返回 Fake-IP（198.18.x.x），已忽略以防 TUN 环路黑洞"
+                    )));
+                }
+            }
             Err(e) if addrs.is_empty() => {
                 return Err(vp_common::Error::Dns(format!("解析 {host} 失败: {e}")));
             }

@@ -310,6 +310,16 @@ pub struct Config {
     /// 全局端口敲门（Port Knocking）隐身门禁
     #[serde(default)]
     pub knock: Option<KnockConfig>,
+    /// 统一延迟测速（仅计入代理链路 ESTABLISHED 后的 HTTP 往返，剔除冷建连/TLS 握手开销，对齐 Mihomo；默认开启）
+    #[serde(alias = "unified-delay", alias = "unified_delay", default)]
+    pub unified_delay: Option<bool>,
+}
+
+impl Config {
+    /// 是否启用 unified-delay（默认 true，可通过 `unified-delay: false` 关闭）
+    pub fn unified_delay_enabled(&self) -> bool {
+        self.unified_delay.unwrap_or(true)
+    }
 }
 
 fn de_hosts_map<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>

@@ -440,6 +440,7 @@ pub fn suite_def(suite: u16) -> Option<SuiteDef> {
 /// 单方向记录层密钥
 pub(crate) struct Direction {
     alg: &'static ring::aead::Algorithm,
+    secret: Vec<u8>,
     key: Vec<u8>,
     iv: [u8; 12],
     seq: u64,
@@ -453,6 +454,7 @@ impl Direction {
         let iv = hkdf_expand_label(&prk, "iv", &[], 12)?;
         Ok(Direction {
             alg: suite.alg,
+            secret: secret.to_vec(),
             key,
             iv: iv.try_into().unwrap(),
             seq: 0,
@@ -509,11 +511,11 @@ impl Direction {
         Ok((plain[pos], plain[..pos].to_vec()))
     }
 
-    /// 密钥更新（KeyUpdate）：traffic upd
+    /// 密钥更新（KeyUpdate）：RFC 8446 §7.2 从原 application_traffic_secret_N 派生 N+1
     fn update(&mut self) -> Result<()> {
-        let prk = ring::hkdf::Prk::new_less_safe(self.suite.hkdf_alg, &self.key.clone());
-        let secret = hkdf_expand_label(&prk, "traffic upd", &[], self.suite.hash_len)?;
-        *self = Direction::new(self.suite, &secret)?;
+        let prk = ring::hkdf::Prk::new_less_safe(self.suite.hkdf_alg, &self.secret);
+        let next_secret = hkdf_expand_label(&prk, "traffic upd", &[], self.suite.hash_len)?;
+        *self = Direction::new(self.suite, &next_secret)?;
         Ok(())
     }
 }
@@ -1045,9 +1047,10 @@ where
     // transcript：CH 消息（记录体 = 握手消息）
     let mut transcript: Vec<u8> = ch.record[5..].to_vec();
 
-    // 2. 读 ServerHello（明文握手记录）
+    // 2. 读 ServerHello（明文握手记录，兼容跨多条 TLS 记录分片）
     #[allow(unused_assignments)] // 循环内赋值，编译器无法静态确认
     let (mut suite, mut peer_group, mut peer_share) = (0u16, 0u16, Vec::new());
+    let mut sh_it = MsgIter::new();
     loop {
         let frame = read_record(&mut conn, None).await?;
         let body = match frame {
@@ -1059,9 +1062,11 @@ where
                 return Err(Error::ProtoMsg(format!("utls: 握手期收到记录类型 {inner}")));
             }
         };
-        let mut it = MsgIter::new();
-        it.push(&body);
-        if let Some((ty, msg)) = it.next_msg() {
+        if sh_it.buf.len().saturating_add(body.len()) > 256 * 1024 {
+            return Err(Error::Proto("utls: ServerHello 握手消息超长"));
+        }
+        sh_it.push(&body);
+        if let Some((ty, msg)) = sh_it.next_msg() {
             if ty != 2 {
                 return Err(Error::ProtoMsg(format!("utls: 首条消息非 SH（{ty}）")));
             }
@@ -1164,6 +1169,9 @@ where
                 return Err(Error::ProtoMsg(format!("utls: 握手期记录类型 {inner}")));
             }
         };
+        if it.buf.len().saturating_add(data.len()) > 256 * 1024 {
+            return Err(Error::Proto("utls: 握手消息缓冲超长"));
+        }
         it.push(&data);
         while let Some((ty, msg)) = it.next_msg() {
             // transcript 需要完整握手消息（含 4 字节头）
@@ -1397,6 +1405,11 @@ impl<S: tokio::io::AsyncRead + Unpin> UtlsStream<S> {
             self.rx_closed = true;
             return Ok(false);
         }
+        if outer == 20 {
+            // RFC 8446 §5 中间盒兼容模式：部分 CDN/服务端在数据期仍可能发 dummy ChangeCipherSpec，安全跳过
+            let _ = self.raw.split_to(len);
+            return Ok(false);
+        }
         if outer != REC_APPDATA {
             return Err(Error::ProtoMsg(format!("utls: 数据期记录类型 {outer}")));
         }
@@ -1409,12 +1422,15 @@ impl<S: tokio::io::AsyncRead + Unpin> UtlsStream<S> {
                 Ok(true)
             }
             REC_HANDSHAKE => {
-                // KeyUpdate / NewSessionTicket
-                if !data.is_empty() && data[0] == HS_KEY_UPDATE {
-                    let req = data.get(1).copied().unwrap_or(0);
-                    self.rx.update()?;
-                    if req == 1 {
-                        self.tx.update()?;
+                // 数据期可能包含一条或多条 NewSessionTicket / KeyUpdate 握手消息
+                let mut hs = MsgIter::new();
+                hs.push(&data);
+                while let Some((ty, msg)) = hs.next_msg() {
+                    if ty == HS_KEY_UPDATE {
+                        // RFC 8446 §4.6.3: 更新接收侧密钥；仅在已同步发送己方 KeyUpdate 时才升级 tx，
+                        // 这里暂保持原 tx 密钥以免对端尚未收到响应前解码失步。
+                        let _req = msg.first().copied().unwrap_or(0);
+                        self.rx.update()?;
                     }
                 }
                 Ok(false)

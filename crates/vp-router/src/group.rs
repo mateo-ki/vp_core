@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,6 +114,7 @@ pub struct Group {
     selected: AtomicUsize,
     alive: Mutex<Vec<bool>>,
     delay_ms: Mutex<Vec<Option<u32>>>,
+    cooldown_until: Mutex<Vec<Option<Instant>>>,
     test_url: String,
     interval: u64,
     tolerance: u32,
@@ -147,6 +148,7 @@ impl Group {
             selected: AtomicUsize::new(initial),
             alive: Mutex::new(vec![false; n]),
             delay_ms: Mutex::new(vec![None; n]),
+            cooldown_until: Mutex::new(vec![None; n]),
             test_url: spec
                 .test_url
                 .unwrap_or_else(|| "http://www.gstatic.com/generate_204".into()),
@@ -187,8 +189,40 @@ impl Group {
                 i.min(n - 1)
             }
             GroupType::UrlTest | GroupType::Fallback => {
-                let i = self.selected.load(Ordering::Relaxed);
-                i.min(n - 1)
+                let i = self.selected.load(Ordering::Relaxed).min(n - 1);
+                let now = Instant::now();
+                let alive = self.alive.lock().unwrap();
+                let delay = self.delay_ms.lock().unwrap();
+                let cooldown = self.cooldown_until.lock().unwrap();
+                let in_cooldown = cooldown
+                    .get(i)
+                    .and_then(|c| *c)
+                    .is_some_and(|until| until > now);
+                if !in_cooldown {
+                    return i;
+                }
+                // 当前选中节点处于实连冷却期：优先挑未冷却且存活的低延迟节点
+                self.members
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| {
+                        !cooldown
+                            .get(idx)
+                            .and_then(|c| *c)
+                            .is_some_and(|until| until > now)
+                    })
+                    .min_by_key(|&(idx, _)| {
+                        let is_alive = alive.get(idx).copied().unwrap_or(false);
+                        let ms = match self.ty {
+                            GroupType::UrlTest => {
+                                delay.get(idx).copied().flatten().unwrap_or(u32::MAX)
+                            }
+                            _ => idx as u32,
+                        };
+                        (!is_alive, ms, idx)
+                    })
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(i)
             }
             GroupType::LoadBalance => match self.lb_strategy {
                 LbStrategy::RoundRobin => {
@@ -348,8 +382,12 @@ impl Group {
         {
             let mut alive = self.alive.lock().unwrap();
             let mut delay = self.delay_ms.lock().unwrap();
+            let mut cooldown = self.cooldown_until.lock().unwrap();
             alive[i] = ok;
             delay[i] = if ok { Some(res_ms) } else { None };
+            if ok {
+                cooldown[i] = None;
+            }
         }
         if ok {
             Ok(res_ms)
@@ -371,8 +409,12 @@ impl Group {
         if let Some(i) = self.member_names.iter().position(|n| &**n == member) {
             let mut alive = self.alive.lock().unwrap();
             let mut delay = self.delay_ms.lock().unwrap();
+            let mut cooldown = self.cooldown_until.lock().unwrap();
             alive[i] = result_ms.is_some();
             delay[i] = result_ms;
+            if result_ms.is_some() {
+                cooldown[i] = None;
+            }
         }
     }
 
@@ -418,6 +460,7 @@ impl Group {
                 return;
             }
         };
+        let probe_started = Instant::now();
         let semaphore = global_probe_semaphore().clone();
         let members = Arc::new(self.members.clone());
         let next = Arc::new(AtomicUsize::new(0));
@@ -465,30 +508,59 @@ impl Group {
                 if v == u32::MAX { None } else { Some(v) }
             })
             .collect();
-        self.apply_probe_results(&results);
+        self.apply_probe_results_at(&results, Some(probe_started));
     }
 
+    #[cfg(test)]
     fn apply_probe_results(&self, results: &[Option<u32>]) {
-        {
-            let mut alive = self.alive.lock().unwrap();
-            for (i, r) in results.iter().enumerate() {
-                alive[i] = r.is_some();
+        self.apply_probe_results_at(results, None);
+    }
+
+    fn apply_probe_results_at(&self, results: &[Option<u32>], probe_started: Option<Instant>) {
+        let n = self.members.len();
+        if n == 0 || results.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut alive = self.alive.lock().unwrap();
+        let mut delay = self.delay_ms.lock().unwrap();
+        let mut cooldown = self.cooldown_until.lock().unwrap();
+        for (i, r) in results.iter().enumerate().take(n) {
+            let active_cooldown = cooldown[i].is_some_and(|until| {
+                if until <= now {
+                    return false;
+                }
+                match probe_started {
+                    // 后台测速期间才触发的实时失败（或仍在有效期内的实连冷却）不被旧探针样本推翻
+                    Some(started) => until > started + Duration::from_secs(30),
+                    None => false,
+                }
+            });
+            if active_cooldown {
+                alive[i] = false;
+                delay[i] = None;
+                continue;
             }
-            let mut delay = self.delay_ms.lock().unwrap();
-            for (i, r) in results.iter().enumerate() {
-                delay[i] = *r;
+            alive[i] = r.is_some();
+            delay[i] = *r;
+            if r.is_some() {
+                cooldown[i] = None;
             }
         }
         match self.ty {
             GroupType::UrlTest => {
-                // 容差滞回：仅当新最优显著优于当前选择时切换
-                let cur = self.selected.load(Ordering::Relaxed);
-                let cur_ms = self.delay_ms.lock().unwrap()[cur];
+                // 容差滞回：仅当新最优未冷却且显著优于当前选择时切换（在同一把锁下完成防 TOCTOU）
+                let cur = self.selected.load(Ordering::Relaxed).min(n - 1);
+                let cur_in_cooldown = cooldown[cur].is_some_and(|u| u > now);
+                let cur_ms = if cur_in_cooldown { None } else { delay[cur] };
                 let mut best: Option<(usize, u32)> = None;
-                for (i, r) in results.iter().enumerate() {
-                    if let Some(ms) = r {
-                        if best.is_none_or(|(_, b)| *ms < b) {
-                            best = Some((i, *ms));
+                for i in 0..n.min(results.len()) {
+                    if cooldown[i].is_some_and(|u| u > now) {
+                        continue;
+                    }
+                    if let Some(ms) = delay[i] {
+                        if best.is_none_or(|(_, b)| ms < b) {
+                            best = Some((i, ms));
                         }
                     }
                 }
@@ -507,9 +579,10 @@ impl Group {
                 }
             }
             GroupType::Fallback => {
-                // 按顺序取第一个存活
-                let cur = self.selected.load(Ordering::Relaxed);
-                let target = results.iter().position(|r| r.is_some());
+                // 按顺序取第一个存活且未冷却的节点
+                let cur = self.selected.load(Ordering::Relaxed).min(n - 1);
+                let target = (0..n.min(results.len()))
+                    .find(|&i| alive[i] && !cooldown[i].is_some_and(|u| u > now));
                 if let Some(ti) = target {
                     if ti != cur {
                         debug!(
@@ -948,6 +1021,9 @@ impl Outbound for Group {
             return self.connect_relay(sess, dst).await;
         }
 
+        const FAILOVER_COOLDOWN: Duration = Duration::from_secs(30);
+        const MAX_FAILOVER_CANDIDATES: usize = 4;
+
         let primary_idx = self.pick_index(sess);
         let primary = self.members[primary_idx.min(self.members.len() - 1)].clone();
         match primary.connect_stream(sess, dst).await {
@@ -960,31 +1036,41 @@ impl Outbound for Group {
                         "组 {} 选定节点 {} 连接失败: {first_err}，自动故障转移...",
                         self.name, self.member_names[primary_idx]
                     );
-                    {
-                        let mut alive = self.alive.lock().unwrap();
-                        if primary_idx < alive.len() {
-                            alive[primary_idx] = false;
-                        }
-                    }
+                    let now = Instant::now();
+                    self.mark_member_failed(primary_idx, now + FAILOVER_COOLDOWN);
 
-                    // 优先选择健康检查确认存活的节点，并限制单次连接重试不超过 2 次，
-                    // 避免大量连续超时拖垮客户端连接导致 ERR_TUNNEL_CONNECTION_FAILED
+                    // 优先选择未在冷却期且健康的低延迟节点，其次未在冷却期节点，最后冷却期节点，
+                    // 单次最多依次尝试 4 个备用节点以兼顾恢复率与总耗时预算
                     let candidates: Vec<usize> = {
                         let alive = self.alive.lock().unwrap();
-                        let mut alives = Vec::new();
-                        let mut others = Vec::new();
-                        for (idx, _) in self.members.iter().enumerate() {
-                            if idx == primary_idx {
-                                continue;
-                            }
-                            if alive.get(idx).copied().unwrap_or(false) {
-                                alives.push(idx);
-                            } else {
-                                others.push(idx);
-                            }
-                        }
-                        alives.extend(others);
-                        alives.into_iter().take(2).collect()
+                        let delay = self.delay_ms.lock().unwrap();
+                        let cooldown = self.cooldown_until.lock().unwrap();
+                        let mut ranked: Vec<(u8, u32, usize)> = self
+                            .members
+                            .iter()
+                            .enumerate()
+                            .filter(|&(idx, _)| idx != primary_idx)
+                            .map(|(idx, _)| {
+                                let is_alive = alive.get(idx).copied().unwrap_or(false);
+                                let in_cooldown = cooldown
+                                    .get(idx)
+                                    .and_then(|c| *c)
+                                    .is_some_and(|until| until > now);
+                                let tier = match (is_alive, in_cooldown) {
+                                    (true, false) => 0,
+                                    (false, false) => 1,
+                                    (_, true) => 2,
+                                };
+                                let ms = delay.get(idx).copied().flatten().unwrap_or(u32::MAX);
+                                (tier, ms, idx)
+                            })
+                            .collect();
+                        ranked.sort_unstable();
+                        ranked
+                            .into_iter()
+                            .take(MAX_FAILOVER_CANDIDATES)
+                            .map(|(_, _, idx)| idx)
+                            .collect()
                     };
 
                     for idx in candidates {
@@ -996,15 +1082,11 @@ impl Outbound for Group {
                                     self.name, self.member_names[idx]
                                 );
                                 self.selected.store(idx, Ordering::Relaxed);
-                                {
-                                    let mut alive = self.alive.lock().unwrap();
-                                    if idx < alive.len() {
-                                        alive[idx] = true;
-                                    }
-                                }
+                                self.mark_member_alive(idx);
                                 return Ok(stream);
                             }
                             Err(e) => {
+                                self.mark_member_failed(idx, Instant::now() + FAILOVER_COOLDOWN);
                                 warn!(
                                     "组 {} 备用节点 {} 连接失败: {e}",
                                     self.name, self.member_names[idx]
@@ -1119,6 +1201,34 @@ impl Outbound for EmptyOutbound {
 }
 
 impl Group {
+    /// 实时连接失败时标记节点失活、清除旧延迟并写入冷却截止时间
+    fn mark_member_failed(&self, idx: usize, until: Instant) {
+        let mut alive = self.alive.lock().unwrap();
+        let mut delay = self.delay_ms.lock().unwrap();
+        let mut cooldown = self.cooldown_until.lock().unwrap();
+        if idx < alive.len() {
+            alive[idx] = false;
+        }
+        if idx < delay.len() {
+            delay[idx] = None;
+        }
+        if idx < cooldown.len() {
+            cooldown[idx] = Some(until);
+        }
+    }
+
+    /// 故障转移成功后标记节点存活并解除冷却
+    fn mark_member_alive(&self, idx: usize) {
+        let mut alive = self.alive.lock().unwrap();
+        let mut cooldown = self.cooldown_until.lock().unwrap();
+        if idx < alive.len() {
+            alive[idx] = true;
+        }
+        if idx < cooldown.len() {
+            cooldown[idx] = None;
+        }
+    }
+
     /// select 组当前选中的成员
     pub fn selected_member(&self) -> Option<Arc<dyn Outbound>> {
         if self.members.is_empty() {
@@ -1140,23 +1250,35 @@ impl Group {
     /// 改用支持 UDP 的成员——存活的优先；url-test 取延迟最低，其余按配置顺序。
     /// 同 sing-box urltest 按网络类型分别择优；否则"首个成员是 http 节点"的常见分组里 UDP 永远失败。
     pub(crate) fn pick_udp(&self, sess: &Session) -> Arc<dyn Outbound> {
-        let picked = self.pick(sess);
-        if picked.support_udp() || matches!(self.ty, GroupType::Select | GroupType::Relay) {
+        let idx = self.pick_index(sess);
+        let picked = self
+            .members
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| self.pick(sess));
+        if matches!(self.ty, GroupType::Select | GroupType::Relay) {
             return picked;
         }
-        let alive = self.alive.lock().unwrap().clone();
-        let delay = self.delay_ms.lock().unwrap().clone();
+        let now = Instant::now();
+        let alive = self.alive.lock().unwrap();
+        let delay = self.delay_ms.lock().unwrap();
+        let cooldown = self.cooldown_until.lock().unwrap();
+        let picked_cooled = cooldown.get(idx).and_then(|c| *c).is_some_and(|u| u > now);
+        if picked.support_udp() && !picked_cooled {
+            return picked;
+        }
         self.members
             .iter()
             .enumerate()
             .filter(|(_, m)| m.support_udp())
             .min_by_key(|&(i, _)| {
+                let in_cooldown = cooldown.get(i).and_then(|c| *c).is_some_and(|u| u > now);
                 let is_alive = alive.get(i).copied().unwrap_or(false);
                 let ms = match self.ty {
                     GroupType::UrlTest => delay.get(i).copied().flatten().unwrap_or(u32::MAX),
-                    _ => 0,
+                    _ => i as u32,
                 };
-                (!is_alive, ms)
+                (in_cooldown, !is_alive, ms, i)
             })
             .map(|(_, m)| m.clone())
             .unwrap_or(picked)
@@ -1864,5 +1986,116 @@ mod tests {
             "req1 already succeeded; req2 hang must fall back to req1_rtt instead of timing out",
         );
         assert!(ms < 180, "实测={ms}ms");
+    }
+
+    struct ToggleFailOutbound {
+        name: Arc<str>,
+        should_fail: AtomicBool,
+        connects: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Outbound for ToggleFailOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn connect_stream(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+        ) -> Result<Box<dyn ProxyStream>> {
+            self.connects.fetch_add(1, Ordering::Relaxed);
+            if self.should_fail.load(Ordering::Relaxed) {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "mock fail",
+                )));
+            }
+            let (a, _b) = tokio::io::duplex(256);
+            Ok(Box::new(a))
+        }
+
+        async fn connect_over(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+            underlying: Box<dyn ProxyStream>,
+        ) -> Result<Box<dyn ProxyStream>> {
+            Ok(underlying)
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn connect_packet(
+            &self,
+            _sess: &Session,
+            _dst: &DstAddr,
+        ) -> Result<Box<dyn PacketConn>> {
+            Err(Error::Unsupported("mock".into()))
+        }
+
+        fn remote_addr(&self) -> Option<(String, u16)> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_marks_cooldown_clears_delay_and_skips_cooled_member() {
+        let m0 = Arc::new(ToggleFailOutbound {
+            name: "n0".into(),
+            should_fail: AtomicBool::new(true),
+            connects: AtomicUsize::new(0),
+        });
+        let m1 = Arc::new(ToggleFailOutbound {
+            name: "n1".into(),
+            should_fail: AtomicBool::new(true),
+            connects: AtomicUsize::new(0),
+        });
+        let m2 = Arc::new(ToggleFailOutbound {
+            name: "n2".into(),
+            should_fail: AtomicBool::new(false),
+            connects: AtomicUsize::new(0),
+        });
+        let mut spec = GroupSpec::new(
+            "auto",
+            GroupType::UrlTest,
+            vec!["n0".into(), "n1".into(), "n2".into()],
+        );
+        spec.interval = 60;
+        spec.tolerance = 50;
+        let group = Group::new(
+            spec,
+            vec![
+                m0.clone() as Arc<dyn Outbound>,
+                m1.clone() as Arc<dyn Outbound>,
+                m2.clone() as Arc<dyn Outbound>,
+            ],
+            None,
+        );
+        // 初始化：n0 为主选，n1 看似延迟更低 (80ms) 但正在冷却中，n2 正常 (150ms)
+        group.apply_probe_results(&[Some(50), Some(80), Some(150)]);
+        {
+            let mut cooldown = group.cooldown_until.lock().unwrap();
+            cooldown[1] = Some(Instant::now() + Duration::from_secs(30));
+        }
+        let sess = Session::new_tcp("test".into(), None, DstAddr::new("example.com", 443));
+        let _ = group
+            .connect_stream(&sess, &sess.dst)
+            .await
+            .expect("failover should pick healthy non-cooled n2");
+
+        // n0 失败并清延迟+进冷却；n1 处于冷却期应被跳过（排在 Tier 2，Tier 0 的 n2 优先成功）
+        assert_eq!(m0.connects.load(Ordering::Relaxed), 1);
+        assert_eq!(m1.connects.load(Ordering::Relaxed), 0);
+        assert_eq!(m2.connects.load(Ordering::Relaxed), 1);
+
+        let states = group.member_states();
+        assert_eq!(states[0].1, None);
+        assert!(!states[0].2);
+        assert!(states[2].2);
+        assert_eq!(group.selected_name().as_ref(), "n2");
     }
 }

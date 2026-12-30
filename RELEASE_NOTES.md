@@ -1,3 +1,20 @@
+# 🚀 VP_Core v1.7.21 发布说明 / Release Notes：Chrome uTLS 与 WS Early-Data 链路加固、首包零字节重试与策略组冷却转移
+
+> **"打通普通 TLS+WS/HTTPUpgrade 节点的 Chrome uTLS 指纹模拟与 WebSocket `?ed=<N>` Early-Data 惰性 101 握手，补齐拨号握手预算超时与首包零字节透明重连，并为 `url-test`/`fallback` 策略组引入 30s 实连失败冷却与健康节点避让故障转移。"**
+
+### 🔒 uTLS 指纹、TLS 兼容与安全回退（`vp-transport`, `vp-protocol`）
+- **普通 TLS 节点默认启用 Chrome uTLS（含兼容白名单回退）**：在非 ECH / gRPC / XHTTP 的普通 TLS+WS/HTTPUpgrade 节点上真正启用 Chrome `ClientHello` 指纹（替代仅在 REALITY 生效的行为）；忽略服务端数据期发来的 RFC 8446 dummy `ChangeCipherSpec (20)`，修复 `Direction::update` `KeyUpdate` 密钥派生与分片 `ServerHello` 缓冲问题；仅在遇到 TLS 版本/扩展/套件兼容性错误时才自动标记并平滑回退 `rustls`（按 `(server_host, server_name, alpn)` 15 分钟 TTL 隔离，绝不对网络超时/RST 或证书校验失败降级），同步覆盖 `dial_transport` 的 `shadow-tls` 链式路径。
+
+### ⚡ WebSocket Early-Data、抗弱网与状态机加固（`vp-transport`, `vp-protocol`）
+- **支持 `?ed=<N>` Early-Data 惰性 101 握手**：解析路径尾部的 `?ed=<N>` 并通过 `Sec-WebSocket-Protocol`（`URL_SAFE_NO_PAD`）携带首包明文完成零往返建链（含 30ms 服务端先发言兜底与 8s 握手超时）。
+- **修复 `WsStream` 跨读写半部 Waker 死锁与 Pong 背压**：拆分读/写侧握手与刷盘 waker，消除 `tokio::io::split` 下双任务竞争导致的连接卡死；`flush_pong_if_needed` 在底层 flush 完成后清标并限制背压期 Pong 排队上限，修复 32 位目标 64 位帧长解析截断。
+- **单 IP 对冲拨号、握手预算与首包零字节透明重连**：单 IP `dial_single_addr_hedged` 引入 2.5s 对冲并发建链、6s TCP + 8s 传输层握手预算；`dispatch_stream` 接入 `relay_with_first_flight_retry`，以 `biased;` 优先等待客户端首包以保障 VLESS+WS Early-Data 单包合并，对幂等首包（TLS ClientHello / `GET|HEAD|OPTIONS`）的 0 字节断开执行 1 次透明重连重发。
+
+### 🔀 策略组失败冷却与故障转移优化（`vp-router`）
+- **30s 实连失败冷却与分层故障转移**：`UrlTest` / `Fallback` 成员实连失败时立即置为失活、清零延迟并进入 30s 冷却，`pick_index` / `pick_udp` 与故障转移候选排序按"未冷却且存活（延迟升序）→ 未冷却 → 已冷却"分级避让，单次最多尝试 4 个候选；后台 `probe_all` 在同一锁内同步刷新选择并尊重探测启动后新触发的实连冷却。
+
+---
+
 # 🚀 VP_Core v1.7.20 发布说明 / Release Notes：`unified-delay` Keep-Alive 测速对齐、纯测速节点 DNS 注入与 Fake-IP 隔离修复（#13）
 
 > **"原生接入并默认启用 `unified-delay` Keep-Alive 暖连接测速（剔除冷建连与 TLS 握手耗时），同步修复 `vpcore test` 跳过内置节点 DNS 注入、系统 DNS 返回宿主 TUN Fake-IP（`198.18.x.x`）以及信号量排队侵蚀超时引发的偶发全节点超时问题。"**

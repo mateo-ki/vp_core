@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
 use vp_common::now_millis;
 use vp_core::conn_table::ConnMeta;
 use vp_core::inbound::InboundCtx;
+use vp_core::outbound::Outbound;
 use vp_core::session::Session;
+use vp_core::sniff::PeekedStream;
 use vp_core::stream::ProxyStream;
 use vp_core::tunnel::{RelayHook, relay};
 
@@ -244,7 +246,152 @@ pub async fn dispatch_stream(
         stats: Some(ctx.stats.clone()),
         ..Default::default()
     };
-    let _ = relay(client, remote, hook).await;
+    if outbound.name() != crate::consts::OUTBOUND_DIRECT && outbound.name() != "REJECT" {
+        relay_with_first_flight_retry(outbound, &sess, client, remote, hook).await;
+    } else {
+        let _ = relay(client, remote, hook).await;
+    }
+}
+
+/// 首段载荷是否属于可安全重放的幂等握手/只读请求（避免重放 POST/PUT/写操作）
+fn is_idempotent_first_flight(buf: &[u8]) -> bool {
+    // TLS Handshake 记录（0x16 0x03 ...，如 ClientHello）
+    if buf.len() >= 3 && buf[0] == 0x16 && buf[1] == 0x03 {
+        return true;
+    }
+    buf.starts_with(b"GET ") || buf.starts_with(b"HEAD ") || buf.starts_with(b"OPTIONS ")
+}
+
+/// 代理出站首包零字节断开保护：
+/// 先短暂优先读取客户端首包以维持 VLESS + WS Early-Data 单包合并；当客户端发出可幂等重放的
+/// 首段载荷（TLS ClientHello / GET|HEAD|OPTIONS）后，若远端尚未回传任何字节即出现 0 字节 EOF
+/// 或重置，透明重连 1 次并重发已缓存的首段载荷后再进入常规双向转发。
+async fn relay_with_first_flight_retry(
+    outbound: Arc<dyn Outbound>,
+    sess: &Session,
+    mut client: Box<dyn ProxyStream>,
+    mut remote: Box<dyn ProxyStream>,
+    hook: RelayHook,
+) {
+    const FIRST_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+    const FIRST_FLIGHT_RETRY_CAP: usize = 64 * 1024;
+
+    let mut cli_buf = vec![0u8; 16 * 1024];
+    let mut srv_buf = vec![0u8; 16 * 1024];
+
+    // 优先等待客户端首包（120ms 窗口），避免提前 poll remote.read() 迫使 VLESS/WS 拆散 Early-Data；
+    // 超时（如服务端先发言协议 SSH/SMTP）直接退入常规双向转发。
+    let mut first_tx: Vec<u8> = tokio::select! {
+        biased;
+        r_cli = client.read(&mut cli_buf) => {
+            match r_cli {
+                Ok(0) | Err(_) => {
+                    let _ = relay(client, remote, hook).await;
+                    return;
+                }
+                Ok(n) => cli_buf[..n].to_vec(),
+            }
+        }
+        _ = tokio::time::sleep(FIRST_FLIGHT_WAIT) => {
+            let _ = relay(client, remote, hook).await;
+            return;
+        }
+    };
+
+    if remote.write_all(&first_tx).await.is_err() || remote.flush().await.is_err() {
+        if is_idempotent_first_flight(&first_tx) {
+            debug!("[TCP] {} 首包写出即失败，透明重连 1 次", sess.dst);
+            if let Ok(mut new_rem) = outbound.connect_stream(sess, &sess.dst).await {
+                if new_rem.write_all(&first_tx).await.is_ok() && new_rem.flush().await.is_ok() {
+                    let _ = relay(client, new_rem, hook).await;
+                    return;
+                }
+            }
+            warn!("[TCP] {} 首包透明重连仍失败", sess.dst);
+        }
+        let _ = client.shutdown().await;
+        return;
+    }
+
+    if !is_idempotent_first_flight(&first_tx) {
+        let _ = relay(client, remote, hook).await;
+        return;
+    }
+
+    let mut client_eof = false;
+    loop {
+        tokio::select! {
+            r_srv = remote.read(&mut srv_buf) => {
+                match r_srv {
+                    Ok(0) | Err(_) => {
+                        debug!("[TCP] {} 代理首包零字节断开，透明重连重试 1 次", sess.dst);
+                        if let Ok(mut new_rem) = outbound.connect_stream(sess, &sess.dst).await {
+                            if new_rem.write_all(&first_tx).await.is_ok()
+                                && new_rem.flush().await.is_ok()
+                            {
+                                // 若此前已见到 client_eof，交由 relay 中的 adaptive_copy 统一 shutdown 一次
+                                let _ = relay(client, new_rem, hook).await;
+                                return;
+                            }
+                        }
+                        warn!("[TCP] {} 首包零字节断开重试失败", sess.dst);
+                        let _ = client.shutdown().await;
+                        return;
+                    }
+                    Ok(n) => {
+                        let rem: Box<dyn ProxyStream> =
+                            Box::new(PeekedStream::new(remote, srv_buf[..n].to_vec()));
+                        let _ = relay(client, rem, hook).await;
+                        return;
+                    }
+                }
+            }
+            r_cli = client.read(&mut cli_buf), if !client_eof => {
+                match r_cli {
+                    Ok(0) => {
+                        // 不在此处提前 shutdown，避免进入 relay 后二次 shutdown 触发 H2 流错误
+                        client_eof = true;
+                    }
+                    Ok(m) => {
+                        if first_tx.len() + m <= FIRST_FLIGHT_RETRY_CAP {
+                            first_tx.extend_from_slice(&cli_buf[..m]);
+                            if remote.write_all(&cli_buf[..m]).await.is_err()
+                                || remote.flush().await.is_err()
+                            {
+                                debug!("[TCP] {} 首包后续分片写出失败，透明重连重试 1 次", sess.dst);
+                                if let Ok(mut new_rem) =
+                                    outbound.connect_stream(sess, &sess.dst).await
+                                {
+                                    if new_rem.write_all(&first_tx).await.is_ok()
+                                        && new_rem.flush().await.is_ok()
+                                    {
+                                        let _ = relay(client, new_rem, hook).await;
+                                        return;
+                                    }
+                                }
+                                warn!("[TCP] {} 首包分片重连重试失败", sess.dst);
+                                let _ = client.shutdown().await;
+                                return;
+                            }
+                        } else {
+                            if remote.write_all(&cli_buf[..m]).await.is_err()
+                                || remote.flush().await.is_err()
+                            {
+                                let _ = client.shutdown().await;
+                                return;
+                            }
+                            let _ = relay(client, remote, hook).await;
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = client.shutdown().await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn send_client_failure(client: &mut Box<dyn ProxyStream>, reply: ClientReply<'_>) {

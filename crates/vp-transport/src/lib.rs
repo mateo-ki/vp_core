@@ -451,24 +451,89 @@ fn explicit_or_derived_alpn(cfg: &TransportConfig, grpc: &[String], ws: &[String
     Vec::new()
 }
 
+const UTLS_FALLBACK_TTL: Duration = Duration::from_secs(15 * 60);
+const UTLS_FALLBACK_CAP: usize = 1024;
+type UtlsFallbackKey = (String, Option<String>, Vec<String>);
+
+fn utls_fallback_hosts()
+-> &'static std::sync::Mutex<std::collections::HashMap<UtlsFallbackKey, std::time::Instant>> {
+    static S: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<UtlsFallbackKey, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn utls_cache_key(server_host: &str, cfg: &TransportConfig, alpn: &[String]) -> UtlsFallbackKey {
+    (
+        server_host.to_ascii_lowercase(),
+        cfg.server_name.as_deref().map(str::to_ascii_lowercase),
+        alpn.to_vec(),
+    )
+}
+
+pub fn note_utls_fallback_for_cfg(server_host: &str, cfg: &TransportConfig) {
+    let alpn = explicit_or_derived_alpn(cfg, &["h2".into()], &["http/1.1".into()]);
+    let key = utls_cache_key(server_host, cfg, &alpn);
+    let mut map = utls_fallback_hosts().lock().unwrap();
+    let now = std::time::Instant::now();
+    if map.len() >= UTLS_FALLBACK_CAP {
+        map.retain(|_, ts| now.duration_since(*ts) < UTLS_FALLBACK_TTL);
+        if map.len() >= UTLS_FALLBACK_CAP {
+            map.clear();
+        }
+    }
+    map.insert(key, now);
+}
+
+fn utls_fallback_rejected(server_host: &str, cfg: &TransportConfig, alpn: &[String]) -> bool {
+    let key = utls_cache_key(server_host, cfg, alpn);
+    let mut map = utls_fallback_hosts().lock().unwrap();
+    match map.get(&key).copied() {
+        Some(ts) if ts.elapsed() < UTLS_FALLBACK_TTL => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+/// 仅对 TLS 版本/扩展/套件兼容性错误回退标准 rustls；网络瞬断与证书/安全校验失败绝不静默降级
+fn is_utls_compat_error(err: &vp_common::Error) -> bool {
+    match err {
+        vp_common::Error::Unsupported(_) => true,
+        vp_common::Error::Io(_) => false,
+        vp_common::Error::Proto(msg) => {
+            !msg.contains("证书")
+                && !msg.contains("签名")
+                && !msg.contains("对端关闭")
+                && !msg.contains("低阶无效点")
+        }
+        vp_common::Error::ProtoMsg(msg) => {
+            !msg.contains("证书")
+                && !msg.contains("签名")
+                && !msg.contains("verifier")
+                && !msg.contains("解密失败")
+        }
+        _ => false,
+    }
+}
+
 /// 在任意底层流之上层叠传输层封装（gRPC / TLS / uTLS / REALITY / WebSocket）
 pub async fn wrap_transport(
     stream: Box<dyn ProxyStream>,
     server_host: &str,
     cfg: &TransportConfig,
 ) -> Result<Box<dyn ProxyStream>> {
-    // 只提示走 TLS 的节点（gRPC 恒走 TLS）：明文节点配指纹本无意义，不算"写了却不生效"
-    if cfg.reality.is_none() && (cfg.tls || cfg.grpc.is_some()) {
+    if let Some(g) = &cfg.grpc {
         if let Some(fp) = &cfg.fingerprint {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
+            static WARNED_GRPC: std::sync::Once = std::sync::Once::new();
+            WARNED_GRPC.call_once(|| {
                 tracing::warn!(
-                    "client-fingerprint {fp:?} 未生效：浏览器指纹模板只用于 REALITY 握手，其余 TLS 走 rustls 标准握手（本提示每进程一次）"
+                    "gRPC 传输节点上的 client-fingerprint {fp:?} 暂走 rustls h2（本提示每进程一次）"
                 )
             });
         }
-    }
-    if let Some(g) = &cfg.grpc {
         // grpc 生态默认 TLS + ALPN h2
         let tls = tls::tls_connect(
             stream,
@@ -485,11 +550,6 @@ pub async fn wrap_transport(
         return Ok(Box::new(s));
     }
     if cfg.tls || cfg.reality.is_some() {
-        // uTLS（浏览器指纹）只在 REALITY 握手认证时使用：REALITY 依赖 uTLS ClientHello
-        // 里的 auth 载荷。普通 TLS 站点（尤其 CDN 前置的 ws/grpc 节点）实测与手写 uTLS
-        // 存在互操作缺陷（服务端 TLS 栈半卡：ws 帧头可达、payload 永不到达），一律走
-        // rustls 标准栈。代价：普通 TLS 节点的 client-fingerprint 不生效（mihomo 会用
-        // uTLS 模拟浏览器指纹），函数入口处会提示一次。
         // ECH 配置解析（ech-opts.config 优先，其次 DoH / DNS HTTPS 记录；解析器带缓存）
         let ech_config: Option<Arc<Vec<u8>>> = match &cfg.ech {
             Some(req) => match &req.config {
@@ -520,6 +580,12 @@ pub async fn wrap_transport(
             },
             None => None,
         };
+        let plain_tls_alpn = explicit_or_derived_alpn(cfg, &["h2".into()], &["http/1.1".into()]);
+        let use_utls_plain_tls = cfg.reality.is_none()
+            && cfg.fingerprint.is_some()
+            && ech_config.is_none()
+            && cfg.xhttp.is_none()
+            && !utls_fallback_rejected(server_host, cfg, &plain_tls_alpn);
         let tls: Box<dyn ProxyStream> = if cfg.reality.is_some() {
             let fp = cfg.fingerprint.as_deref().unwrap_or("chrome");
             if !utls::is_chrome_fingerprint(fp)? {
@@ -544,7 +610,48 @@ pub async fn wrap_transport(
             .await?;
             // 直接装箱（不经 Opaque）：XTLS Vision 需要经 ProxyStream::switch_to_raw_read 触达 UtlsStream
             Box::new(s)
+        } else if use_utls_plain_tls {
+            let fp = cfg.fingerprint.as_deref().unwrap_or("chrome");
+            if !utls::is_chrome_fingerprint(fp)? {
+                static WARNED_FP: std::sync::Once = std::sync::Once::new();
+                WARNED_FP.call_once(|| {
+                    tracing::warn!(
+                        "client-fingerprint {fp:?} 尚未单独模板化，普通 TLS 使用内置 Chrome uTLS ClientHello（本提示每进程一次）"
+                    )
+                });
+            }
+            let alpn = explicit_or_derived_alpn(cfg, &["h2".into()], &["http/1.1".into()]);
+            match utls::utls_connect(
+                stream,
+                server_host,
+                &utls::UtlsConfig {
+                    server_name: cfg.server_name.clone(),
+                    alpn,
+                    skip_cert_verify: cfg.skip_cert_verify,
+                    reality: None,
+                },
+            )
+            .await
+            {
+                Ok(s) => Box::new(s),
+                Err(e) if is_utls_compat_error(&e) => {
+                    return Err(vp_common::Error::Io(std::io::Error::other(format!(
+                        "UTLS_RUSTLS_FALLBACK: {e}"
+                    ))));
+                }
+                Err(e) => return Err(e),
+            }
         } else {
+            if cfg.xhttp.is_some() {
+                if let Some(fp) = &cfg.fingerprint {
+                    static WARNED_XHTTP: std::sync::Once = std::sync::Once::new();
+                    WARNED_XHTTP.call_once(|| {
+                        tracing::warn!(
+                            "xhttp 节点上的 client-fingerprint {fp:?} 暂走 rustls 标准握手（本提示每进程一次）"
+                        )
+                    });
+                }
+            }
             let alpn = explicit_or_derived_alpn(cfg, &["h2".into()], &["http/1.1".into()]);
             let s = tls::tls_connect(
                 stream,
@@ -811,6 +918,64 @@ pub async fn dial_tcp_multi(
     dial_tcp_multi_with_opts(host, port, budget, None).await
 }
 
+async fn dial_single_addr_hedged(
+    addr: std::net::SocketAddr,
+    host: &str,
+    port: u16,
+    budget: Duration,
+    opts: Option<&SocketOpts>,
+) -> Result<tokio::net::TcpStream> {
+    const HEDGE_DELAY: Duration = Duration::from_millis(2500);
+    let started = tokio::time::Instant::now();
+    let deadline = started + budget;
+
+    if budget <= HEDGE_DELAY + Duration::from_millis(500) {
+        let tcp = tokio::time::timeout_at(deadline, connect_tcp_stream_with_opts(addr, opts))
+            .await
+            .map_err(|_| {
+                vp_common::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("连接 {host}:{port} 超时"),
+                ))
+            })??;
+        return Ok(tcp);
+    }
+
+    let first = connect_tcp_stream_with_opts(addr, opts);
+    tokio::pin!(first);
+    match tokio::time::timeout(HEDGE_DELAY, &mut first).await {
+        Ok(res) => return res.map_err(vp_common::Error::Io),
+        Err(_) => {
+            tracing::debug!(
+                "单地址拨号 {host}:{port} ({addr}) 首包逾 2.5s 未连上，并发发起冗余建链"
+            );
+        }
+    }
+
+    let second = connect_tcp_stream_with_opts(addr, opts);
+    tokio::pin!(second);
+    let raced = tokio::time::timeout_at(deadline, async {
+        tokio::select! {
+            r1 = &mut first => match r1 {
+                Ok(tcp) => Ok(tcp),
+                Err(_) => second.await,
+            },
+            r2 = &mut second => match r2 {
+                Ok(tcp) => Ok(tcp),
+                Err(_) => first.await,
+            },
+        }
+    })
+    .await
+    .map_err(|_| {
+        vp_common::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("连接 {host}:{port} 超时"),
+        ))
+    })??;
+    Ok(raced)
+}
+
 /// 带有节点专属出站网卡/路由标记的多地址竞速 TCP 拨号
 pub async fn dial_tcp_multi_with_opts(
     host: &str,
@@ -821,27 +986,13 @@ pub async fn dial_tcp_multi_with_opts(
     use std::net::{IpAddr, SocketAddr};
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
-        let tcp = tokio::time::timeout(budget, connect_tcp_stream_with_opts(addr, opts))
-            .await
-            .map_err(|_| {
-                vp_common::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("连接 {host}:{port} 超时"),
-                ))
-            })??;
+        let tcp = dial_single_addr_hedged(addr, host, port, budget, opts).await?;
         tune(&tcp);
         return Ok(tcp);
     }
     let addrs = resolve_node_addrs_with_opts(host, port, opts).await?;
     if addrs.len() == 1 {
-        let tcp = tokio::time::timeout(budget, connect_tcp_stream_with_opts(addrs[0], opts))
-            .await
-            .map_err(|_| {
-                vp_common::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("连接 {host}:{port} 超时"),
-                ))
-            })??;
+        let tcp = dial_single_addr_hedged(addrs[0], host, port, budget, opts).await?;
         tune(&tcp);
         return Ok(tcp);
     }
@@ -1124,42 +1275,104 @@ pub async fn dial_addrs_multi_with_opts(
     }
 }
 
-/// 拨号：TCP → 传输层封装（wrap_transport）
+async fn dial_once(
+    server_host: &str,
+    server_port: u16,
+    cfg: &TransportConfig,
+    tcp_budget: Duration,
+    hs_budget: Duration,
+) -> Result<Box<dyn ProxyStream>> {
+    let tcp = dial_tcp_multi_with_opts(
+        server_host,
+        server_port,
+        tcp_budget,
+        cfg.socket_opts.as_ref(),
+    )
+    .await?;
+    tokio::time::timeout(hs_budget, wrap_transport(Box::new(tcp), server_host, cfg))
+        .await
+        .map_err(|_| {
+            vp_common::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("连接 {server_host}:{server_port} 传输层握手超时"),
+            ))
+        })?
+}
+
+fn is_transient_dial_error(err: &vp_common::Error) -> bool {
+    match err {
+        vp_common::Error::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                return true;
+            }
+            let msg = io_err.to_string();
+            // 仅重拨传输层握手超时/TLS/WS 瞬断，避免对已跑完双 SYN 竞速的 6s TCP 黑洞超时再叠加 12s+
+            (io_err.kind() == std::io::ErrorKind::TimedOut && msg.contains("传输层握手超时"))
+                || msg.contains("TLS 握手失败")
+                || msg.contains("tls handshake")
+                || msg.contains("握手响应中断")
+        }
+        _ => {
+            let msg = err.to_string();
+            msg.contains("传输层握手超时")
+                || msg.contains("握手响应中断")
+                || msg.contains("TLS 握手失败")
+                || msg.contains("tls handshake")
+                || msg.contains("握手期对端关闭")
+        }
+    }
+}
+
+/// 拨号：TCP → 传输层封装（wrap_transport），附带握手预算超时、ECH/uTLS 自动回退与瞬断单次重拨
 pub async fn dial(
     server_host: &str,
     server_port: u16,
     cfg: &TransportConfig,
 ) -> Result<Box<dyn ProxyStream>> {
-    let tcp = dial_tcp_multi_with_opts(
-        server_host,
-        server_port,
-        Duration::from_secs(8),
-        cfg.socket_opts.as_ref(),
-    )
-    .await?;
-    match wrap_transport(Box::new(tcp), server_host, cfg).await {
-        // ECH 被服务端拒绝或丢包超时：底层流已废弃，换新连接重拨并退回普通 TLS
+    const TCP_BUDGET: Duration = Duration::from_secs(6);
+    const HS_BUDGET: Duration = Duration::from_secs(8);
+
+    match dial_once(server_host, server_port, cfg, TCP_BUDGET, HS_BUDGET).await {
+        Ok(s) => Ok(s),
+        // ECH 被服务端拒绝或握手期丢包超时：底层流已废弃，换新连接重拨并退回普通 TLS（绝不误判 TCP 超时）
         Err(e)
             if e.to_string().contains("ECH_REJECTED_FALLBACK")
-                || (cfg.ech.is_some() && e.to_string().contains("超时")) =>
+                || (cfg.ech.is_some() && e.to_string().contains("传输层握手超时")) =>
         {
             tls::note_ech_rejected(server_host);
             for _ in 0..2 {
-                let tcp = dial_tcp_multi_with_opts(
-                    server_host,
-                    server_port,
-                    Duration::from_secs(8),
-                    cfg.socket_opts.as_ref(),
-                )
-                .await?;
-                match wrap_transport(Box::new(tcp), server_host, cfg).await {
+                match dial_once(server_host, server_port, cfg, TCP_BUDGET, HS_BUDGET).await {
                     Err(e2) if e2.to_string().contains("ECH_REJECTED_FALLBACK") => continue,
                     other => return other,
                 }
             }
             Err(e)
         }
-        other => other,
+        // uTLS 对某些老站/TLS1.2/HRR 不兼容时，平滑标记回退到标准 rustls 并立即重拨
+        Err(e) if e.to_string().contains("UTLS_RUSTLS_FALLBACK") => {
+            tracing::warn!(
+                "uTLS 握手失败，节点 {server_host}:{server_port} 回退至 rustls 标准栈: {e}"
+            );
+            note_utls_fallback_for_cfg(server_host, cfg);
+            match dial_once(server_host, server_port, cfg, TCP_BUDGET, HS_BUDGET).await {
+                Err(e2) if is_transient_dial_error(&e2) => {
+                    dial_once(server_host, server_port, cfg, TCP_BUDGET, HS_BUDGET).await
+                }
+                other => other,
+            }
+        }
+        // 瞬时丢包超时 / 首包握手复位：自动清理重拨一次，抑制偶发断连
+        Err(e) if is_transient_dial_error(&e) => {
+            tracing::debug!("节点 {server_host}:{server_port} 建链瞬断 ({e})，自动重拨 1 次");
+            dial_once(server_host, server_port, cfg, TCP_BUDGET, HS_BUDGET).await
+        }
+        Err(e) => Err(e),
     }
 }
 

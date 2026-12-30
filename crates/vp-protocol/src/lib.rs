@@ -374,15 +374,26 @@ pub async fn dial_transport(
         None => vp_transport::dial(server, port, cfg).await,
         Some(st) => {
             ensure_shadowtls_v3(st)?;
-            let tcp = vp_transport::dial_tcp_multi_with_opts(
-                server,
-                port,
-                std::time::Duration::from_secs(8),
-                cfg.socket_opts.as_ref(),
-            )
-            .await?;
-            let s = shadowtls::client_handshake(tcp, &st.password, &st.sni).await?;
-            vp_transport::wrap_transport(Box::new(s), server, &cfg.clone_without_shadow_tls()).await
+            let inner_cfg = cfg.clone_without_shadow_tls();
+            for attempt in 0..2 {
+                let tcp = vp_transport::dial_tcp_multi_with_opts(
+                    server,
+                    port,
+                    std::time::Duration::from_secs(8),
+                    cfg.socket_opts.as_ref(),
+                )
+                .await?;
+                let s = shadowtls::client_handshake(tcp, &st.password, &st.sni).await?;
+                match vp_transport::wrap_transport(Box::new(s), server, &inner_cfg).await {
+                    Ok(wrapped) => return Ok(wrapped),
+                    Err(e) if attempt == 0 && e.to_string().contains("UTLS_RUSTLS_FALLBACK") => {
+                        vp_transport::note_utls_fallback_for_cfg(server, &inner_cfg);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            unreachable!()
         }
     }
 }
